@@ -1,10 +1,55 @@
 import axios from "axios";
 
+export const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || "";
+
 const http = axios.create({
-  baseURL: `${process.env.REACT_APP_BACKEND_URL || ""}/api`,
+  baseURL: `${BACKEND_URL}/api`,
   withCredentials: true,
   timeout: 180000,
 });
+
+// Lightweight in-memory SWR cache + in-flight request deduplication for fast navigation.
+const queryCache = new Map();
+const inflight = new Map();
+
+export function getCachedSync(url, maxAgeMs = 30000) {
+  const entry = queryCache.get(url);
+  if (!entry) return null;
+  if (Date.now() - entry.at > maxAgeMs) return null;
+  return entry.data;
+}
+
+export function cachedGet(url, { ttlMs = 15000, force = false } = {}) {
+  const now = Date.now();
+  const entry = queryCache.get(url);
+  if (!force && entry && now - entry.at < ttlMs) {
+    return Promise.resolve({ data: entry.data, fromCache: true });
+  }
+  if (inflight.has(url)) return inflight.get(url);
+  const p = http
+    .get(url)
+    .then((resp) => {
+      queryCache.set(url, { data: resp.data, at: Date.now() });
+      inflight.delete(url);
+      return { data: resp.data, fromCache: false };
+    })
+    .catch((err) => {
+      inflight.delete(url);
+      throw err;
+    });
+  inflight.set(url, p);
+  return p;
+}
+
+export function invalidateCache(prefix) {
+  if (!prefix) {
+    queryCache.clear();
+    return;
+  }
+  for (const key of queryCache.keys()) {
+    if (key.startsWith(prefix)) queryCache.delete(key);
+  }
+}
 
 // On an expired access token, try the refresh cookie once, then retry.
 http.interceptors.response.use(

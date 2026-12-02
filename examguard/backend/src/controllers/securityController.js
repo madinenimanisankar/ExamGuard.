@@ -3,38 +3,101 @@ const Exam = require('../models/Exam');
 const SecurityEvent = require('../models/SecurityEvent');
 const SecurityAlert = require('../models/SecurityAlert');
 const engine = require('../services/securityEngine');
-const { HttpError, asyncHandler, logAudit } = require('../utils/helpers');
+const securityBus = require('../services/securityBus');
+const cache = require('../utils/cache');
+const { HttpError, asyncHandler, logAuditAsync } = require('../utils/helpers');
 const { scopedExam } = require('../middleware/auth');
 
-// Layer A/B events arrive here (Layer C): validated, throttled, authorized.
-exports.postEvent = asyncHandler(async (req, res) => {
-  const { sessionId, type, meta } = req.body || {};
-  if (!engine.EVENT_TYPES[type]) throw new HttpError(400, 'Unknown security event type');
-  if (!sessionId) throw new HttpError(400, 'sessionId is required');
-  const session = await ExamSession.findById(sessionId);
-  if (!session || String(session.candidateId) !== String(req.user._id)) throw new HttpError(404, 'Exam session not found');
-  if (session.status !== 'active') return res.json({ ok: true, ignored: 'session not active' });
-  const exam = await Exam.findById(session.examId);
-  if (!exam || exam.status !== 'published') return res.json({ ok: true, ignored: 'exam not active' });
-  let occurredAt = req.body?.occurredAt ? new Date(req.body.occurredAt) : new Date();
-  if (Number.isNaN(occurredAt.getTime()) || occurredAt > new Date(Date.now() + 5000)) occurredAt = new Date();
-
-  // Throttle duplicate bursts (client retries, flapping focus).
-  const last = await SecurityEvent.findOne({ sessionId: session._id, type, occurredAt: { $gte: new Date(Date.now() - 3000) } });
-  if (last) return res.json({ ok: true, throttled: true });
-
-  const result = await engine.processSecurityEvent({ exam, session, type, source: 'browser', meta: sanitizeMeta(meta), occurredAt });
-  res.json({ ok: true });
-});
+const THROTTLE_MS = 3000;
 
 function sanitizeMeta(meta) {
   if (!meta || typeof meta !== 'object') return {};
   const out = {};
-  for (const k of ['processName', 'detail', 'url']) {
+  for (const k of ['processName', 'detail', 'url', 'target', 'key']) {
     if (typeof meta[k] === 'string') out[k] = meta[k].slice(0, 120);
+  }
+  for (const k of ['length', 'durationMs', 'screenCount']) {
+    if (Number.isFinite(Number(meta[k]))) out[k] = Number(meta[k]);
   }
   return out;
 }
+
+async function loadActiveSessionAndExam(sessionId, candidateId) {
+  const session = await ExamSession.findById(sessionId)
+    .select('_id examId candidateId status riskScore peakRiskScore alertsCount')
+    .lean();
+  if (!session || String(session.candidateId) !== String(candidateId)) {
+    throw new HttpError(404, 'Exam session not found');
+  }
+  if (session.status !== 'active') return { session, exam: null, inactive: 'session not active' };
+
+  const examKey = `exam:${session.examId}`;
+  let exam = cache.get(examKey);
+  if (!exam) {
+    exam = await Exam.findById(session.examId).select('_id companyId status monitoring').lean();
+    if (exam) cache.set(examKey, exam, 15000);
+  }
+  if (!exam || exam.status !== 'published') return { session, exam: null, inactive: 'exam not active' };
+  return { session, exam, inactive: null };
+}
+
+function normalizeOccurredAt(raw) {
+  let d = raw ? new Date(raw) : new Date();
+  if (Number.isNaN(d.getTime()) || d > new Date(Date.now() + 5000)) d = new Date();
+  return d;
+}
+
+function isThrottled(sessionId, type) {
+  if (type === 'heartbeat') return false;
+  const key = `thr:${sessionId}:${type}`;
+  if (cache.get(key)) return true;
+  cache.set(key, true, THROTTLE_MS);
+  return false;
+}
+
+// Layer A/B single event ingestion: fast in-memory burst dedup + cached exam rules.
+exports.postEvent = asyncHandler(async (req, res) => {
+  const { sessionId, type, meta } = req.body || {};
+  if (!engine.EVENT_TYPES[type]) throw new HttpError(400, 'Unknown security event type');
+  if (!sessionId) throw new HttpError(400, 'sessionId is required');
+
+  const { session, exam, inactive } = await loadActiveSessionAndExam(sessionId, req.user._id);
+  if (inactive) return res.json({ ok: true, ignored: inactive });
+
+  if (isThrottled(session._id, type)) {
+    return res.json({ ok: true, throttled: true });
+  }
+
+  const occurredAt = normalizeOccurredAt(req.body?.occurredAt);
+  await engine.processSecurityEvent({ exam, session, type, source: 'browser', meta: sanitizeMeta(meta), occurredAt });
+  res.json({ ok: true });
+});
+
+// Layer A/B batched event ingestion: processes multiple buffered events in 1 DB cycle.
+exports.postBatch = asyncHandler(async (req, res) => {
+  const { sessionId, events } = req.body || {};
+  if (!sessionId) throw new HttpError(400, 'sessionId is required');
+  if (!Array.isArray(events) || events.length === 0) return res.json({ ok: true, accepted: 0 });
+
+  const { session, exam, inactive } = await loadActiveSessionAndExam(sessionId, req.user._id);
+  if (inactive) return res.json({ ok: true, ignored: inactive });
+
+  const accepted = [];
+  for (const ev of events.slice(0, 25)) {
+    if (!ev || !engine.EVENT_TYPES[ev.type]) continue;
+    if (isThrottled(session._id, ev.type)) continue;
+    accepted.push({
+      type: ev.type,
+      source: 'browser',
+      meta: sanitizeMeta(ev.meta),
+      occurredAt: normalizeOccurredAt(ev.occurredAt),
+    });
+  }
+  if (accepted.length > 0) {
+    await engine.processSecurityBatch({ exam, session, items: accepted });
+  }
+  res.json({ ok: true, accepted: accepted.length });
+});
 
 // HR demo simulator: injects a clearly-labeled SIMULATED device-level event.
 exports.simulate = asyncHandler(async (req, res) => {
@@ -44,10 +107,10 @@ exports.simulate = asyncHandler(async (req, res) => {
   if (!engine.SIMULATION_TYPES.includes(type)) throw new HttpError(400, 'Simulatable event types: prohibited_app, remote_desktop, screen_share');
   let session;
   if (sessionId) {
-    session = await ExamSession.findById(sessionId);
+    session = await ExamSession.findById(sessionId).select('_id examId candidateId status riskScore peakRiskScore alertsCount').lean();
     if (!session || String(session.examId) !== String(exam._id)) throw new HttpError(404, 'Exam session not found for this examination');
   } else {
-    session = await ExamSession.findOne({ examId: exam._id, status: 'active' }).sort({ startedAt: -1 });
+    session = await ExamSession.findOne({ examId: exam._id, status: 'active' }).sort({ startedAt: -1 }).select('_id examId candidateId status riskScore peakRiskScore alertsCount').lean();
     if (!session) throw new HttpError(404, 'No active exam session — a candidate must be taking the exam first');
   }
   const result = await engine.processSecurityEvent({
@@ -55,7 +118,7 @@ exports.simulate = asyncHandler(async (req, res) => {
     meta: { processName: String(req.body?.processName || 'demo-process'), simulated: true },
     occurredAt: new Date(),
   });
-  await logAudit(req, 'security.simulate', { targetType: 'session', targetId: session._id, meta: { type } });
+  logAuditAsync(req, 'security.simulate', { targetType: 'session', targetId: session._id, meta: { type } });
   res.json({
     message: 'SIMULATED event recorded (demo data, not a real device observation)',
     riskScore: result.riskScore,
@@ -89,27 +152,78 @@ exports.review = asyncHandler(async (req, res) => {
   alert.review.reviewedBy = req.user._id;
   alert.review.reviewedAt = new Date();
   await alert.save();
-  await logAudit(req, 'alert.review', { targetType: 'alert', targetId: alert._id, meta: { status } });
+  securityBus.publish(req.user.companyId, { type: 'alert_reviewed', examId: String(alert.examId), alertId: String(alert._id), status });
+  logAuditAsync(req, 'alert.review', { targetType: 'alert', targetId: alert._id, meta: { status } });
   res.json({ alert });
 });
 
 exports.sessions = asyncHandler(async (req, res) => {
-  const filter = { examId: req.query.examId || { $exists: true } };
   const examFilter = { companyId: req.user.companyId };
   if (req.query.examId) examFilter._id = req.query.examId;
   const exams = await Exam.find(examFilter).select('_id title').lean();
   const examMap = new Map(exams.map((e) => [String(e._id), e.title]));
-  const sessions = await ExamSession.find({ examId: { $in: exams.map((e) => e._id) }, ...(req.query.examId ? {} : {}) })
-    .sort({ startedAt: -1 })
-    .limit(100)
-    .populate('candidateId', 'name email')
-    .lean();
+  const sessions = exams.length
+    ? await ExamSession.find({ examId: { $in: exams.map((e) => e._id) } })
+        .sort({ startedAt: -1 })
+        .limit(100)
+        .populate('candidateId', 'name email')
+        .lean()
+    : [];
   res.json({
     sessions: sessions.map((s) => ({
-      id: s._id, examId: s.examId, examTitle: examMap.get(String(s.examId)) || '—', candidate: s.candidateId, status: s.status,
-      startedAt: s.startedAt, endsAt: s.endsAt, submittedAt: s.submittedAt, riskScore: s.riskScore, alertsCount: s.alertsCount,
+      id: s._id,
+      _id: s._id,
+      examId: s.examId,
+      examTitle: examMap.get(String(s.examId)) || '—',
+      candidate: s.candidateId,
+      status: s.status,
+      startedAt: s.startedAt,
+      endsAt: s.endsAt,
+      submittedAt: s.submittedAt,
+      lastActivityAt: s.lastActivityAt,
+      riskScore: s.riskScore,
+      peakRiskScore: s.peakRiskScore || s.riskScore || 0,
+      alertsCount: s.alertsCount,
     })),
   });
 });
+
+exports.sessionEvents = asyncHandler(async (req, res) => {
+  const session = await ExamSession.findById(req.params.sessionId).select('_id examId').lean();
+  if (!session) throw new HttpError(404, 'Session not found');
+  const exam = await Exam.findOne({ _id: session.examId, companyId: req.user.companyId }).select('_id').lean();
+  if (!exam) throw new HttpError(404, 'Session not found');
+  const events = await SecurityEvent.find({ sessionId: session._id, type: { $ne: 'heartbeat' } })
+    .sort({ occurredAt: -1 })
+    .limit(100)
+    .select('_id type source occurredAt meta')
+    .lean();
+  res.json({ events });
+});
+
+// Real-time Server-Sent Events (SSE) stream for HR monitors and alerts consoles.
+exports.stream = (req, res) => {
+  const examIdFilter = req.query.examId ? String(req.query.examId) : null;
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, ts: Date.now() })}\n\n`);
+
+  const unsub = securityBus.subscribe(req.user.companyId, (payload) => {
+    if (examIdFilter && payload.examId && payload.examId !== examIdFilter) return;
+    res.write(`event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`);
+  });
+
+  const keepAlive = setInterval(() => {
+    res.write(': ping\n\n');
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    unsub();
+  });
+};
 
 exports.routesRef = { scopedExam };

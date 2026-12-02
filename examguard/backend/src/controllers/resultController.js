@@ -8,12 +8,23 @@ const { HttpError, asyncHandler, csvEscape, logAudit } = require('../utils/helpe
 // Aggregates score rows for one exam. Academic scores and security-review
 // indicators are kept as separate fields on purpose.
 async function buildResultRows(exam) {
-  const sessions = await ExamSession.find({ examId: exam._id }).populate('candidateId', 'name email').lean();
+  const [sessions, questions, alerts] = await Promise.all([
+    ExamSession.find({ examId: exam._id }).populate('candidateId', 'name email').lean(),
+    Question.find({ examId: exam._id }).select('type marks section').lean(),
+    SecurityAlert.find({ examId: exam._id }, 'sessionId status riskLevel').lean(),
+  ]);
   const sessionIds = sessions.map((s) => s._id);
-  const submissions = await Submission.find({ examId: exam._id, sessionId: { $in: sessionIds } }).lean();
-  const questions = await Question.find({ examId: exam._id }).select('type marks section').lean();
+  const submissions = sessionIds.length
+    ? await Submission.find({ examId: exam._id, sessionId: { $in: sessionIds } }).select('sessionId questionId score status').lean()
+    : [];
   const qMap = new Map(questions.map((q) => [String(q._id), q]));
-  const alerts = await SecurityAlert.find({ examId: exam._id }, 'sessionId status riskLevel').lean();
+
+  const subsBySession = new Map();
+  submissions.forEach((sub) => {
+    const k = String(sub.sessionId);
+    if (!subsBySession.has(k)) subsBySession.set(k, []);
+    subsBySession.get(k).push(sub);
+  });
 
   const alertsBySession = new Map();
   alerts.forEach((a) => {
@@ -25,7 +36,7 @@ async function buildResultRows(exam) {
   });
 
   const rows = sessions.map((s) => {
-    const subs = submissions.filter((x) => String(x.sessionId) === String(s._id));
+    const subs = subsBySession.get(String(s._id)) || [];
     let total = 0;
     let pendingManual = 0;
     const byType = {};

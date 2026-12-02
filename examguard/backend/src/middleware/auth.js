@@ -2,6 +2,7 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Exam = require('../models/Exam');
 const env = require('../config/env');
+const cache = require('../utils/cache');
 const { HttpError } = require('../utils/helpers');
 
 const ACCESS_TTL_MS = 12 * 60 * 60 * 1000;
@@ -40,8 +41,13 @@ async function requireAuth(req, res, next) {
       throw new HttpError(401, 'Session expired. Please log in again.');
     }
     if (payload.type !== 'access') throw new HttpError(401, 'Invalid token type');
-    const user = await User.findById(payload.sub);
-    if (!user) throw new HttpError(401, 'Account no longer exists');
+    const cacheKey = `user:${payload.sub}`;
+    let user = cache.get(cacheKey);
+    if (!user) {
+      user = await User.findById(payload.sub).select('_id name email role companyId emailVerified').lean();
+      if (!user) throw new HttpError(401, 'Account no longer exists');
+      cache.set(cacheKey, user, 10000);
+    }
     req.user = user;
     next();
   } catch (e) {

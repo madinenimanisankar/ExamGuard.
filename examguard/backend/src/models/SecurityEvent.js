@@ -16,5 +16,6 @@ const securityEventSchema = new Schema(
 );
 
 securityEventSchema.index({ sessionId: 1, occurredAt: -1 });
+securityEventSchema.index({ sessionId: 1, type: 1, occurredAt: -1 });
 
 module.exports = mongoose.model('SecurityEvent', securityEventSchema);

@@ -1,20 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
-import http, { apiError } from "@/utils/api";
-import { PageHead, StatusPill, Empty, RiskBadge } from "@/components/bits";
+import http, { apiError, cachedGet, getCachedSync } from "@/utils/api";
+import { PageHead, StatusPill, Empty } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Loader2, PlayCircle, ClipboardList } from "lucide-react";
+import { PlayCircle, ClipboardList } from "lucide-react";
 
 const fmt = (d) => (d ? new Date(d).toLocaleString() : "—");
 
 export default function CandidateDashboard() {
-  const [registrations, setRegistrations] = useState(null);
+  const [registrations, setRegistrations] = useState(() => getCachedSync("/attempts/my", 60000)?.registrations || null);
   const [result, setResult] = useState(null);
 
   const load = useCallback(() => {
-    http.get("/attempts/my").then(({ data }) => setRegistrations(data.registrations)).catch((e) => toast.error(apiError(e)));
+    cachedGet("/attempts/my", { force: true })
+      .then(({ data }) => setRegistrations(data.registrations))
+      .catch((e) => toast.error(apiError(e)));
   }, []);
   useEffect(load, [load]);
 
@@ -27,7 +29,19 @@ export default function CandidateDashboard() {
     }
   };
 
-  if (!registrations) return <p className="py-16 text-center text-sm text-muted-foreground" data-testid="candidate-loading">Loading your examinations…</p>;
+  if (!registrations) {
+    return (
+      <div className="grid gap-5 md:grid-cols-2" data-testid="candidate-loading">
+        {[0, 1].map((i) => (
+          <div key={i} className="h-44 animate-pulse rounded-xl border bg-card p-6">
+            <div className="h-5 w-2/3 rounded bg-muted" />
+            <div className="mt-4 h-3 w-1/2 rounded bg-muted" />
+            <div className="mt-6 h-9 w-40 rounded-lg bg-muted" />
+          </div>
+        ))}
+      </div>
+    );
+  }
 
   const now = new Date();
 
@@ -48,7 +62,7 @@ export default function CandidateDashboard() {
                     <h3 className="font-display text-lg font-semibold" data-testid="candidate-exam-title">{r.exam.title}</h3>
                     <p className="text-xs text-muted-foreground">{r.exam.jobRole}</p>
                   </div>
-                  {r.session?.riskScore > 0 && <RiskBadge level={r.session.riskScore >= 70 ? "high" : "medium"} score={r.session.riskScore} />}
+                  {r.session?.status && <StatusPill status={r.session.status} />}
                 </div>
                 <div className="mt-4 space-y-1 text-sm text-muted-foreground">
                   <p>Window: {fmt(r.exam.startAt)} → {fmt(r.exam.endAt)}</p>

@@ -6,7 +6,8 @@ const Registration = require('../models/Registration');
 const SecurityAlert = require('../models/SecurityAlert');
 const Company = require('../models/Company');
 const { QUESTION_TYPES } = require('../models/Exam');
-const { HttpError, asyncHandler, logAudit } = require('../utils/helpers');
+const cache = require('../utils/cache');
+const { HttpError, asyncHandler, logAudit, logAuditAsync } = require('../utils/helpers');
 const { requireHr, scopedExam } = require('../middleware/auth');
 
 function validateExamPayload(body) {
@@ -50,17 +51,36 @@ exports.create = asyncHandler(async (req, res) => {
 });
 
 exports.list = asyncHandler(async (req, res) => {
-  const exams = await Exam.find({ companyId: req.companyId }).sort({ createdAt: -1 }).lean();
-  const withCounts = await Promise.all(
-    exams.map(async (e) => ({
+  const [exams, company] = await Promise.all([
+    Exam.find({ companyId: req.companyId }).sort({ createdAt: -1 }).lean(),
+    Company.findById(req.companyId).select('status').lean(),
+  ]);
+  const examIds = exams.map((e) => e._id);
+  let qMap = new Map(), invMap = new Map(), sessMap = new Map(), alertMap = new Map();
+  if (examIds.length > 0) {
+    const [qCounts, invCounts, sessCounts, alertCounts] = await Promise.all([
+      Question.aggregate([{ $match: { examId: { $in: examIds } } }, { $group: { _id: '$examId', n: { $sum: 1 } } }]),
+      Invitation.aggregate([{ $match: { examId: { $in: examIds } } }, { $group: { _id: '$examId', n: { $sum: 1 } } }]),
+      ExamSession.aggregate([{ $match: { examId: { $in: examIds } } }, { $group: { _id: '$examId', n: { $sum: 1 } } }]),
+      SecurityAlert.aggregate([{ $match: { examId: { $in: examIds }, status: { $in: ['new', 'under_review'] } } }, { $group: { _id: '$examId', n: { $sum: 1 } } }]),
+    ]);
+    const toMap = (arr) => new Map(arr.map((x) => [String(x._id), x.n]));
+    qMap = toMap(qCounts);
+    invMap = toMap(invCounts);
+    sessMap = toMap(sessCounts);
+    alertMap = toMap(alertCounts);
+  }
+  const withCounts = exams.map((e) => {
+    const id = String(e._id);
+    return {
       ...e,
-      questionCount: await Question.countDocuments({ examId: e._id }),
-      invitationCount: await Invitation.countDocuments({ examId: e._id }),
-      sessionCount: await ExamSession.countDocuments({ examId: e._id }),
-      openAlerts: await SecurityAlert.countDocuments({ examId: e._id, status: { $in: ['new', 'under_review'] } }),
-    }))
-  );
-  res.json({ exams: withCounts, companyStatus: (await Company.findById(req.companyId))?.status });
+      questionCount: qMap.get(id) || 0,
+      invitationCount: invMap.get(id) || 0,
+      sessionCount: sessMap.get(id) || 0,
+      openAlerts: alertMap.get(id) || 0,
+    };
+  });
+  res.json({ exams: withCounts, companyStatus: company?.status });
 });
 
 exports.getOne = asyncHandler(async (req, res) => res.json({ exam: req.exam }));
@@ -70,13 +90,14 @@ exports.update = asyncHandler(async (req, res) => {
   const data = validateExamPayload(req.body);
   Object.assign(req.exam, data);
   await req.exam.save();
+  cache.del(`exam:${req.exam._id}`);
   await logAudit(req, 'exam.update', { targetType: 'exam', targetId: req.exam._id });
   res.json({ exam: req.exam });
 });
 
 exports.publish = asyncHandler(async (req, res) => {
   await assertEditable(req.exam);
-  const company = await Company.findById(req.companyId);
+  const company = await Company.findById(req.companyId).select('status').lean();
   if (!company || company.status !== 'verified') {
     throw new HttpError(403, 'Your company must be verified by the ExamGuard platform administrator before you can publish examinations');
   }
@@ -89,6 +110,7 @@ exports.publish = asyncHandler(async (req, res) => {
   req.exam.totalMarks = await recomputeTotalMarks(req.exam._id);
   req.exam.status = 'published';
   await req.exam.save();
+  cache.del(`exam:${req.exam._id}`);
   await logAudit(req, 'exam.publish', { targetType: 'exam', targetId: req.exam._id });
   res.json({ exam: req.exam });
 });
@@ -96,6 +118,7 @@ exports.publish = asyncHandler(async (req, res) => {
 exports.close = asyncHandler(async (req, res) => {
   req.exam.status = 'closed';
   await req.exam.save();
+  cache.del(`exam:${req.exam._id}`);
   await logAudit(req, 'exam.close', { targetType: 'exam', targetId: req.exam._id });
   res.json({ exam: req.exam });
 });
@@ -109,14 +132,18 @@ exports.remove = asyncHandler(async (req, res) => {
 });
 
 exports.updateMonitoring = asyncHandler(async (req, res) => {
-  await assertEditable(req.exam);
+  if (req.exam.status === 'closed') throw new HttpError(409, 'This examination is closed and can no longer be edited');
   const { monitoring } = req.body || {};
   if (!monitoring || typeof monitoring !== 'object') throw new HttpError(400, 'Monitoring settings are required');
+  const existingTh = req.exam.monitoring?.thresholds?.toObject?.() || req.exam.monitoring?.thresholds || { medium: 40, high: 70, critical: 90 };
   const th = monitoring.thresholds || {};
-  const medium = Number(th.medium), high = Number(th.high), critical = Number(th.critical);
-  if (th.medium != null && (medium < 5 || medium >= (high || 999))) throw new HttpError(400, 'Medium threshold must be below the high threshold');
-  if (th.high != null && (high <= medium || high >= (critical || 999))) throw new HttpError(400, 'Thresholds must be in ascending order (medium < high < critical)');
-  if (th.critical != null && critical <= (high || 0)) throw new HttpError(400, 'Critical threshold must be above the high threshold');
+  const medium = th.medium != null ? Number(th.medium) : existingTh.medium;
+  const high = th.high != null ? Number(th.high) : existingTh.high;
+  const critical = th.critical != null ? Number(th.critical) : existingTh.critical;
+  if (![medium, high, critical].every(Number.isFinite)) throw new HttpError(400, 'Thresholds must be valid numbers');
+  if (medium < 5 || medium >= high || high >= critical || critical > 100) {
+    throw new HttpError(400, 'Thresholds must be in ascending order (5 <= medium < high < critical <= 100)');
+  }
   if (monitoring.prohibitedList != null) {
     if (!Array.isArray(monitoring.prohibitedList) || monitoring.prohibitedList.some((s) => typeof s !== 'string' || s.length > 60)) {
       throw new HttpError(400, 'Prohibited list must be an array of short strings');
@@ -127,11 +154,12 @@ exports.updateMonitoring = asyncHandler(async (req, res) => {
     fullscreenRequired: Boolean(monitoring.fullscreenRequired),
     simulatorEnabled: monitoring.simulatorEnabled == null ? req.exam.monitoring.simulatorEnabled : Boolean(monitoring.simulatorEnabled),
     weights: { ...req.exam.monitoring.weights.toObject(), ...(monitoring.weights || {}) },
-    thresholds: { ...req.exam.monitoring.thresholds.toObject(), ...(monitoring.thresholds || {}) },
+    thresholds: { medium, high, critical },
     prohibitedList: monitoring.prohibitedList ?? req.exam.monitoring.prohibitedList,
   };
   await req.exam.save();
-  await logAudit(req, 'exam.monitoring.update', { targetType: 'exam', targetId: req.exam._id });
+  cache.del(`exam:${req.exam._id}`);
+  logAuditAsync(req, 'exam.monitoring.update', { targetType: 'exam', targetId: req.exam._id });
   res.json({ exam: req.exam });
 });
 

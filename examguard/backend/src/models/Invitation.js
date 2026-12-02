@@ -20,5 +20,7 @@ const invitationSchema = new Schema(
 );
 
 invitationSchema.index({ examId: 1, email: 1 });
+invitationSchema.index({ examId: 1, createdAt: -1 });
+invitationSchema.index({ examId: 1, emailStatus: 1 });
 
 module.exports = mongoose.model('Invitation', invitationSchema);

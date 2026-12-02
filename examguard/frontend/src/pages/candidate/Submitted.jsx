@@ -12,9 +12,9 @@ export default function Submitted() {
         <CheckCircle2 className="mx-auto h-12 w-12 text-emerald-500" />
         <h1 className="mt-4 font-display text-2xl font-bold" data-testid="submitted-title">Examination submitted</h1>
         {state?.examTitle && <p className="mt-1 text-sm text-muted-foreground">{state.examTitle}</p>}
-        {summary && (
+        {summary && (summary.autoScore != null || summary.pendingReview > 0) && (
           <div className="mt-5 space-y-1 rounded-xl bg-muted p-4 text-sm" data-testid="submitted-summary">
-            <p>Auto-evaluated score so far: <span className="font-semibold">{summary.autoScore}</span></p>
+            {summary.autoScore != null && <p>Auto-evaluated score so far: <span className="font-semibold">{summary.autoScore}</span></p>}
             {summary.pendingReview > 0 && <p className="text-amber-700">{summary.pendingReview} descriptive answer(s) await manual review.</p>}
           </div>
         )}

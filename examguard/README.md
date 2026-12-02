@@ -24,13 +24,13 @@ detections are treated as contextual signals — never as automatic proof of mis
 ## Architecture
 
 ```
-┌───────────────────────────┐  REST/JSON   ┌──────────────────────────┐        ┌─────────────┐
-│  React SPA (CRA)          │ ───────────► │  Express.js REST API     │ ─────► │  MongoDB    │
-│  - HR portal              │  JWT cookies │  - auth & RBAC           │ Mongoose│ users       │
-│  - candidate exam runner  │ ◄─────────── │  - exams/questions       │        │ companies   │
+┌───────────────────────────┐  REST + SSE  ┌──────────────────────────┐        ┌─────────────┐
+│  React SPA (CRA, lazy)    │ ───────────► │  Express.js REST API     │ ─────► │  MongoDB    │
+│  - HR portal + live SSE   │  JWT cookies │  - auth & RBAC + gzip    │ Mongoose│ users       │
+│  - candidate exam runner  │ ◄─────────── │  - exams/questions       │  pool  │ companies   │
 │  - security alerts console│  httpOnly    │  - invitations/attempts  │        │ exams, ...  │
 └───────────────────────────┘              │  - rule engine (Layer C) │        └─────────────┘
-       Layer A: browser events             └──────────────────────────┘
+       Layer A: browser events (batched)   └──────────────────────────┘
        Layer B: device events (simulated, clearly labeled)      Layer D: configurable rules
 ```
 
@@ -49,9 +49,10 @@ examguard/
 │       │                     # ExamSession, Submission, SecurityEvent, SecurityAlert, AuditLog
 │       ├── middleware/       # auth (JWT + roles), error handling
 │       ├── controllers/      # auth, exams, questions, invitations, attempts, security, results, admin
-│       ├── services/         # mailer (managed Resend), evaluator (MCQ + code runner), securityEngine
+│       ├── services/         # mailer, evaluator (MCQ + code runner), securityEngine, securityBus (SSE)
+│       ├── utils/            # helpers, TTL cache
 │       └── scripts/seed.js   # idempotent demo data
-├── frontend/                 # React (CRA + Tailwind + shadcn/ui)
+├── frontend/                 # React (CRA + Tailwind + shadcn/ui + React.lazy route splitting + SWR cache)
 │   └── src/pages/            # landing, auth, hr/, candidate/, admin
 └── docs/BUILD_STAGES.md      # stage-by-stage build & test guide (Windows commands)
 ```

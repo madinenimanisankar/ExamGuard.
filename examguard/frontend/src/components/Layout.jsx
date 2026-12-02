@@ -1,25 +1,32 @@
 import { Link, NavLink, Outlet, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
-import { ShieldCheck, LogOut, LayoutDashboard, Radar, Settings2 } from "lucide-react";
+import http, { invalidateCache } from "@/utils/api";
+import { ShieldCheck, LogOut, LayoutDashboard, Radar, Settings2, ClipboardList } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export default function Layout() {
-  const { user, setUser, company } = useAuth();
+  const { user, setUser, setCompany, company } = useAuth();
   const navigate = useNavigate();
 
   const links =
     user?.role === "admin"
       ? [{ to: "/admin", label: "Platform Admin", icon: Settings2 }]
-      : [
-          { to: "/hr", label: "My Exams", icon: LayoutDashboard },
-          { to: "/alerts", label: "Security Alerts", icon: Radar },
-        ];
+      : user?.role === "candidate"
+        ? [{ to: "/candidate", label: "My Exams", icon: ClipboardList }]
+        : [
+            { to: "/hr", label: "My Exams", icon: LayoutDashboard },
+            { to: "/alerts", label: "Security Alerts", icon: Radar },
+          ];
+
+  const homePath = user?.role === "admin" ? "/admin" : user?.role === "candidate" ? "/candidate" : "/hr";
 
   const logout = async () => {
     try {
-      await fetch(`${process.env.REACT_APP_BACKEND_URL}/api/auth/logout`, { method: "POST", credentials: "include" });
+      await http.post("/auth/logout");
     } catch { /* ignore */ }
+    invalidateCache();
     setUser(null);
+    setCompany(null);
     navigate("/login");
   };
 
@@ -27,7 +34,7 @@ export default function Layout() {
     <div className="min-h-screen bg-background" data-testid="app-shell">
       <header className="sticky top-0 z-40 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
         <div className="mx-auto flex h-16 max-w-7xl items-center gap-6 px-4 sm:px-6">
-          <Link to={user?.role === "admin" ? "/admin" : "/hr"} className="flex items-center gap-2" data-testid="brand-link">
+          <Link to={homePath} className="flex items-center gap-2" data-testid="brand-link">
             <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0B1220] text-white">
               <ShieldCheck className="h-5 w-5" />
             </span>

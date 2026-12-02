@@ -5,7 +5,8 @@ const ExamSession = require('../models/ExamSession');
 const SecurityAlert = require('../models/SecurityAlert');
 const AuditLog = require('../models/AuditLog');
 const mailer = require('../services/mailer');
-const { HttpError, asyncHandler, logAudit } = require('../utils/helpers');
+const cache = require('../utils/cache');
+const { HttpError, asyncHandler, logAudit, logAuditAsync } = require('../utils/helpers');
 
 exports.overview = asyncHandler(async (req, res) => {
   const [companies, pendingCompanies, users, exams, publishedExams, sessions, activeSessions, alerts, openAlerts] = await Promise.all([
@@ -36,6 +37,7 @@ exports.verifyCompany = asyncHandler(async (req, res) => {
   company.verifiedAt = status === 'verified' ? new Date() : null;
   company.verifiedBy = req.user._id;
   await company.save();
+  cache.del(`company:${company._id}`);
   const owner = await User.findById(company.ownerUserId);
   if (status === 'verified' && owner) await mailer.sendCompanyVerifiedEmail(company, owner);
   await logAudit(req, 'admin.company.verify', { targetType: 'company', targetId: company._id, meta: { status } });
@@ -57,7 +59,7 @@ exports.auditLogs = asyncHandler(async (req, res) => {
 // Platform admin sees alerts at a high level for abuse investigation.
 // This access is itself audit-logged.
 exports.alertsOverview = asyncHandler(async (req, res) => {
-  await logAudit(req, 'admin.alerts_view', {});
+  logAuditAsync(req, 'admin.alerts_view', {});
   const alerts = await SecurityAlert.find({})
     .sort({ createdAt: -1 })
     .limit(100)

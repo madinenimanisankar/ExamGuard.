@@ -3,6 +3,8 @@
 // Every alert is explainable: reasons[] records each contributing signal.
 const SecurityEvent = require('../models/SecurityEvent');
 const SecurityAlert = require('../models/SecurityAlert');
+const ExamSession = require('../models/ExamSession');
+const securityBus = require('./securityBus');
 
 const WINDOW_MINUTES = 15;
 const PER_TYPE_CAP = 5;
@@ -13,14 +15,55 @@ const EVENT_TYPES = {
   fullscreen_exit: 'Exited full-screen mode',
   copy_attempt: 'Copy attempt inside the exam',
   paste_attempt: 'Paste attempt inside the exam',
+  cut_attempt: 'Cut attempt inside the exam',
+  right_click: 'Context menu (right-click) inside the exam',
+  shortcut_attempt: 'Blocked/monitored keyboard shortcut attempt',
+  page_unload: 'Exam page refreshed or closed',
+  multi_tab: 'Multiple exam tabs/windows detected',
+  multi_monitor: 'Extended/multiple monitor indicator',
+  network_offline: 'Network connection interrupted',
   prohibited_app: 'Prohibited application indicator (SIMULATED DEMO)',
   remote_desktop: 'Remote desktop tool indicator (SIMULATED DEMO)',
   screen_share: 'Screen sharing tool indicator (SIMULATED DEMO)',
   heartbeat: 'Session heartbeat',
 };
 
+const EVENT_CATEGORIES = {
+  tab_hidden: 'focus',
+  window_blur: 'focus',
+  fullscreen_exit: 'focus',
+  copy_attempt: 'clipboard',
+  paste_attempt: 'clipboard',
+  cut_attempt: 'clipboard',
+  right_click: 'input',
+  shortcut_attempt: 'input',
+  page_unload: 'navigation',
+  multi_tab: 'navigation',
+  multi_monitor: 'environment',
+  network_offline: 'connectivity',
+  prohibited_app: 'simulation',
+  remote_desktop: 'simulation',
+  screen_share: 'simulation',
+};
+
 const SIMULATION_TYPES = ['prohibited_app', 'remote_desktop', 'screen_share'];
-const DEFAULT_WEIGHTS = { tab_hidden: 10, window_blur: 8, fullscreen_exit: 20, copy_attempt: 5, paste_attempt: 5, prohibited_app: 70, remote_desktop: 80, screen_share: 60 };
+const DEFAULT_WEIGHTS = {
+  tab_hidden: 10,
+  window_blur: 8,
+  fullscreen_exit: 20,
+  copy_attempt: 5,
+  paste_attempt: 5,
+  cut_attempt: 5,
+  right_click: 3,
+  shortcut_attempt: 8,
+  page_unload: 10,
+  multi_tab: 25,
+  multi_monitor: 10,
+  network_offline: 0,
+  prohibited_app: 70,
+  remote_desktop: 80,
+  screen_share: 60,
+};
 const DEFAULT_THRESHOLDS = { medium: 40, high: 70, critical: 90 };
 
 function levelFor(score, th) {
@@ -30,68 +73,170 @@ function levelFor(score, th) {
   return 'low';
 }
 
-async function processSecurityEvent({ exam, session, type, source, meta, occurredAt }) {
-  const evt = await SecurityEvent.create({ examId: exam._id, sessionId: session._id, candidateId: session.candidateId, type, source, occurredAt, meta: meta || {}, processedAt: new Date() });
+// Deduplicates correlated tab_hidden + window_blur pairs within 1.5s so a single
+// tab switch is not double-counted or given an artificial multi-signal bonus.
+function countEffectiveEvents(events) {
+  const counts = {};
+  const tabHiddenTimes = [];
+  for (const e of events) {
+    if (e.type === 'tab_hidden') tabHiddenTimes.push(new Date(e.occurredAt).getTime());
+  }
+  for (const e of events) {
+    if (e.type === 'window_blur') {
+      const t = new Date(e.occurredAt).getTime();
+      const paired = tabHiddenTimes.some((ht) => Math.abs(t - ht) <= 1500);
+      if (paired) continue;
+    }
+    counts[e.type] = (counts[e.type] || 0) + 1;
+  }
+  return counts;
+}
 
-  if (type === 'heartbeat') {
-    session.lastActivityAt = occurredAt;
-    await session.save();
-    return { event: evt, riskScore: session.riskScore, alert: null };
+async function processSecurityBatch({ exam, session, items }) {
+  if (!items || !items.length) return { events: [], riskScore: session.riskScore || 0, level: 'low', alert: null };
+
+  const latestAt = items.reduce((m, it) => (it.occurredAt > m ? it.occurredAt : m), items[0].occurredAt);
+  const nonHeartbeats = items.filter((it) => it.type !== 'heartbeat');
+
+  const docs = items.map((it) => ({
+    examId: exam._id,
+    sessionId: session._id,
+    candidateId: session.candidateId,
+    type: it.type,
+    source: it.source,
+    occurredAt: it.occurredAt,
+    meta: it.meta || {},
+    processedAt: new Date(),
+  }));
+
+  if (nonHeartbeats.length === 0) {
+    await Promise.all([
+      SecurityEvent.insertMany(docs, { ordered: false }),
+      ExamSession.updateOne({ _id: session._id }, { $set: { lastActivityAt: latestAt } }),
+    ]);
+    securityBus.publish(exam.companyId, {
+      type: 'heartbeat',
+      examId: String(exam._id),
+      sessionId: String(session._id),
+      lastActivityAt: latestAt,
+    });
+    return { events: docs, riskScore: session.riskScore || 0, level: levelFor(session.riskScore || 0, { ...DEFAULT_THRESHOLDS, ...(exam.monitoring?.thresholds || {}) }), alert: null };
   }
 
-  const since = new Date(occurredAt.getTime() - WINDOW_MINUTES * 60000);
-  const recent = await SecurityEvent.find({ sessionId: session._id, type: { $ne: 'heartbeat' }, occurredAt: { $gte: since } }).sort({ occurredAt: -1 }).lean();
+  const since = new Date(latestAt.getTime() - WINDOW_MINUTES * 60000);
+  const [inserted, priorRecent, existingAlert] = await Promise.all([
+    SecurityEvent.insertMany(docs, { ordered: false }),
+    SecurityEvent.find({
+      sessionId: session._id,
+      type: { $nin: ['heartbeat', 'network_offline'] },
+      occurredAt: { $gte: since },
+    })
+      .select('_id type source occurredAt meta')
+      .sort({ occurredAt: -1 })
+      .limit(100)
+      .lean(),
+    SecurityAlert.findOne({ sessionId: session._id, status: { $in: ['new', 'under_review'] } }),
+  ]);
+
+  // Combine newly inserted non-heartbeat docs with priorRecent if insertMany wasn't visible yet,
+  // avoiding duplicate _ids.
+  const seenIds = new Set(priorRecent.map((e) => String(e._id)));
+  const recent = [...priorRecent];
+  for (const ins of inserted) {
+    if (ins.type !== 'heartbeat' && ins.type !== 'network_offline' && !seenIds.has(String(ins._id))) {
+      recent.unshift({ _id: ins._id, type: ins.type, source: ins.source, occurredAt: ins.occurredAt, meta: ins.meta });
+    }
+  }
+  recent.sort((a, b) => new Date(b.occurredAt) - new Date(a.occurredAt));
 
   const weights = { ...DEFAULT_WEIGHTS, ...(exam.monitoring?.weights || {}) };
   const th = { ...DEFAULT_THRESHOLDS, ...(exam.monitoring?.thresholds || {}) };
-  const counts = {};
-  recent.forEach((e) => { counts[e.type] = (counts[e.type] || 0) + 1; });
+  const counts = countEffectiveEvents(recent);
 
-  let score = 0;
+  let rawScore = 0;
   const reasons = [];
+  const activeCategories = new Set();
   for (const [t, c] of Object.entries(counts)) {
     const w = weights[t] || 0;
     if (w <= 0) continue;
     const capped = Math.min(c, PER_TYPE_CAP);
-    score += w * capped;
+    rawScore += w * capped;
+    if (EVENT_CATEGORIES[t]) activeCategories.add(EVENT_CATEGORIES[t]);
     reasons.push(`${EVENT_TYPES[t] || t}: ${c} event(s) in the last ${WINDOW_MINUTES} minutes (+${w * capped})`);
   }
-  if (Object.keys(counts).length >= 2) {
-    score += 10;
-    reasons.push('Multiple different signal types combined (+10)');
+  if (activeCategories.size >= 2) {
+    rawScore += 10;
+    reasons.push('Multiple signal categories correlated (+10)');
   }
 
+  const score = Math.min(100, Math.round(rawScore));
   const level = levelFor(score, th);
-  let alert = null;
+  let alert = existingAlert;
+  let newAlertCreated = false;
 
   if (score >= th.medium) {
-    const dominant = Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0];
-    const evidence = recent.slice(0, 10).map((e) => ({ eventId: e._id, eventType: e.type, source: e.source, at: e.occurredAt, meta: e.meta || {} }));
-    const existing = await SecurityAlert.findOne({ sessionId: session._id, status: { $in: ['new', 'under_review'] } });
-    if (existing && score > existing.riskScore) {
-      existing.riskScore = score;
-      existing.riskLevel = level;
-      existing.reasons = reasons;
-      existing.evidence = evidence;
-      existing.category = dominant;
-      await existing.save();
-      alert = existing;
-    } else if (!existing) {
-      alert = await SecurityAlert.create({
-        examId: exam._id, companyId: exam.companyId, sessionId: session._id, candidateId: session.candidateId,
-        category: dominant, riskScore: score, riskLevel: level, reasons, evidence, status: 'new',
-      });
+    const dominant = Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || nonHeartbeats[0].type;
+    const evidence = recent.slice(0, 10).map((e) => ({
+      eventId: e._id,
+      eventType: e.type,
+      source: e.source,
+      at: e.occurredAt,
+      meta: e.meta || {},
+    }));
+    if (existingAlert) {
+      existingAlert.riskScore = Math.max(existingAlert.riskScore || 0, score);
+      existingAlert.riskLevel = levelFor(existingAlert.riskScore, th);
+      existingAlert.reasons = reasons;
+      existingAlert.evidence = evidence;
+      existingAlert.category = dominant;
+      await existingAlert.save();
+      alert = existingAlert;
     } else {
-      alert = existing;
+      alert = await SecurityAlert.create({
+        examId: exam._id,
+        companyId: exam.companyId,
+        sessionId: session._id,
+        candidateId: session.candidateId,
+        category: dominant,
+        riskScore: score,
+        riskLevel: level,
+        reasons,
+        evidence,
+        status: 'new',
+      });
+      newAlertCreated = true;
     }
   }
 
-  session.riskScore = Math.max(session.riskScore || 0, score);
-  session.alertsCount = await SecurityAlert.countDocuments({ sessionId: session._id });
-  session.lastActivityAt = occurredAt;
-  await session.save();
+  const peakRiskScore = Math.max(session.peakRiskScore || 0, session.riskScore || 0, score);
+  const update = {
+    $set: { riskScore: score, peakRiskScore, lastActivityAt: latestAt },
+    ...(newAlertCreated ? { $inc: { alertsCount: 1 } } : {}),
+  };
+  await ExamSession.updateOne({ _id: session._id }, update);
 
-  return { event: evt, riskScore: score, level, alert };
+  securityBus.publish(exam.companyId, {
+    type: alert ? 'alert_update' : 'session_update',
+    examId: String(exam._id),
+    sessionId: String(session._id),
+    riskScore: score,
+    peakRiskScore,
+    level,
+    alertsCount: (session.alertsCount || 0) + (newAlertCreated ? 1 : 0),
+    alertId: alert ? String(alert._id) : null,
+    lastActivityAt: latestAt,
+  });
+
+  return { events: inserted, riskScore: score, peakRiskScore, level, alert };
 }
 
-module.exports = { EVENT_TYPES, SIMULATION_TYPES, DEFAULT_WEIGHTS, DEFAULT_THRESHOLDS, processSecurityEvent };
+async function processSecurityEvent({ exam, session, type, source, meta, occurredAt }) {
+  const res = await processSecurityBatch({
+    exam,
+    session,
+    items: [{ type, source, meta, occurredAt }],
+  });
+  return { event: res.events[0], riskScore: res.riskScore, peakRiskScore: res.peakRiskScore, level: res.level, alert: res.alert };
+}
+
+module.exports = { EVENT_TYPES, SIMULATION_TYPES, DEFAULT_WEIGHTS, DEFAULT_THRESHOLDS, processSecurityEvent, processSecurityBatch };

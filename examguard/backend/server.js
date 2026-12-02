@@ -3,10 +3,35 @@ const helmet = require('helmet');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
 const rateLimit = require('express-rate-limit');
+const zlib = require('zlib');
 const env = require('./src/config/env');
 const connectDB = require('./src/config/db');
 const routes = require('./src/routes');
 const { notFound, errorHandler } = require('./src/middleware/error');
+
+// Lightweight gzip response compression (skips SSE streams and tiny payloads).
+function gzipMiddleware(req, res, next) {
+  const accept = req.headers['accept-encoding'] || '';
+  if (!accept.includes('gzip') || req.path.endsWith('/security/stream')) return next();
+
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    const raw = JSON.stringify(body);
+    if (Buffer.byteLength(raw) < 1024) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.send(raw);
+    }
+    zlib.gzip(raw, (err, compressed) => {
+      if (err || res.headersSent) return origJson(body);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.send(compressed);
+    });
+    return res;
+  };
+  next();
+}
 
 // Strips MongoDB operator keys ($gt, $where, dotted paths) from request bodies.
 function sanitizeBody(value) {
@@ -22,13 +47,32 @@ function sanitizeBody(value) {
   }
 }
 
+function buildCorsOrigin() {
+  const allowed = new Set(
+    [env.appBaseUrl, ...(process.env.ALLOWED_ORIGINS || '').split(',')]
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+  if (env.nodeEnv !== 'production') {
+    allowed.add('http://localhost:3000');
+    allowed.add('http://127.0.0.1:3000');
+  }
+  return (origin, cb) => {
+    if (!origin) return cb(null, true);
+    const norm = origin.replace(/\/+$/, '');
+    if (allowed.has(norm) || env.nodeEnv !== 'production') return cb(null, true);
+    return cb(new Error('Origin not allowed by CORS'));
+  };
+}
+
 async function main() {
   await connectDB();
   const app = express();
   app.set('trust proxy', 1);
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
-  app.use(cors({ origin: true, credentials: true }));
-  app.use(express.json({ limit: '1mb' }));
+  app.use(cors({ origin: buildCorsOrigin(), credentials: true }));
+  app.use(gzipMiddleware);
+  app.use(express.json({ limit: '1mb', type: ['application/json', 'text/plain'] }));
   app.use(cookieParser());
   app.use((req, res, next) => {
     if (req.body && typeof req.body === 'object') sanitizeBody(req.body);

@@ -1,20 +1,35 @@
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import { toast } from "sonner";
-import http, { apiError } from "@/utils/api";
+import http, { apiError, BACKEND_URL, invalidateCache } from "@/utils/api";
 import { PageHead, StatusPill, RiskBadge, Empty } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
-import { RefreshCw, FlaskConical, SlidersHorizontal, Save, Loader2 } from "lucide-react";
+import { RefreshCw, FlaskConical, SlidersHorizontal, Save, Loader2, Radio, Clock } from "lucide-react";
 
 const SIM_TYPES = [
   { id: "prohibited_app", label: "Prohibited app (e.g. AnyDesk)" },
   { id: "remote_desktop", label: "Remote desktop tool" },
   { id: "screen_share", label: "Screen sharing tool" },
 ];
-const WEIGHT_KEYS = ["tab_hidden", "window_blur", "fullscreen_exit", "copy_attempt", "paste_attempt", "prohibited_app", "remote_desktop", "screen_share"];
+const WEIGHT_KEYS = [
+  "tab_hidden", "window_blur", "fullscreen_exit", "copy_attempt", "paste_attempt",
+  "cut_attempt", "right_click", "shortcut_attempt", "page_unload", "multi_tab", "multi_monitor",
+  "prohibited_app", "remote_desktop", "screen_share",
+];
+
+function riskLevelFor(score, th) {
+  const medium = th?.medium ?? 40;
+  const high = th?.high ?? 70;
+  const critical = th?.critical ?? 90;
+  if (score >= critical) return "critical";
+  if (score >= high) return "high";
+  if (score >= medium) return "medium";
+  return "low";
+}
 
 export default function ExamMonitor() {
   const { examId } = useParams();
@@ -23,6 +38,17 @@ export default function ExamMonitor() {
   const [settings, setSettings] = useState(null);
   const [sim, setSim] = useState({ sessionId: "", type: "prohibited_app", processName: "AnyDesk.exe" });
   const [busy, setBusy] = useState(false);
+  const [savingRules, setSavingRules] = useState(false);
+  const [liveConnected, setLiveConnected] = useState(false);
+  const [timelineSession, setTimelineSession] = useState(null);
+  const [timelineEvents, setTimelineEvents] = useState([]);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+
+  const loadSessions = useCallback(() => {
+    http.get(`/security/sessions?examId=${examId}`)
+      .then(({ data }) => setSessions(data.sessions))
+      .catch((e) => toast.error(apiError(e)));
+  }, [examId]);
 
   const load = useCallback(() => {
     http.get(`/exams/${examId}`).then(({ data }) => {
@@ -35,15 +61,67 @@ export default function ExamMonitor() {
         prohibitedList: (data.exam.monitoring?.prohibitedList || []).join(", "),
       });
     }).catch((e) => toast.error(apiError(e)));
-    http.get(`/security/sessions?examId=${examId}`).then(({ data }) => setSessions(data.sessions)).catch((e) => toast.error(apiError(e)));
-  }, [examId]);
+    loadSessions();
+  }, [examId, loadSessions]);
+
   useEffect(() => {
     load();
-    const t = setInterval(load, 15000);
-    return () => clearInterval(t);
-  }, [load]);
+    const fallback = setInterval(loadSessions, 60000);
+    return () => clearInterval(fallback);
+  }, [load, loadSessions]);
+
+  // Real-time SSE updates (< 10ms latency) instead of 15s polling
+  useEffect(() => {
+    const es = new EventSource(`${BACKEND_URL}/api/security/stream?examId=${encodeURIComponent(examId)}`, { withCredentials: true });
+    es.addEventListener("connected", () => setLiveConnected(true));
+    es.onerror = () => setLiveConnected(false);
+
+    const onRisk = (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        setSessions((prev) => {
+          const exists = prev.some((s) => (s.id || s._id) === d.sessionId);
+          if (!exists) {
+            loadSessions();
+            return prev;
+          }
+          return prev.map((s) =>
+            (s.id || s._id) === d.sessionId
+              ? { ...s, riskScore: d.riskScore, peakRiskScore: d.peakRiskScore ?? s.peakRiskScore, alertsCount: d.alertsCount ?? s.alertsCount, lastActivityAt: d.lastActivityAt }
+              : s
+          );
+        });
+      } catch { /* ignore */ }
+    };
+    const onHeartbeat = (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        setSessions((prev) => prev.map((s) => ((s.id || s._id) === d.sessionId ? { ...s, lastActivityAt: d.lastActivityAt } : s)));
+      } catch { /* ignore */ }
+    };
+    es.addEventListener("session_update", onRisk);
+    es.addEventListener("alert_update", onRisk);
+    es.addEventListener("heartbeat", onHeartbeat);
+    return () => es.close();
+  }, [examId, loadSessions]);
+
+  const openTimeline = async (s) => {
+    const sid = s.id || s._id;
+    setTimelineSession(s);
+    setTimelineLoading(true);
+    try {
+      const { data } = await http.get(`/security/sessions/${sid}/events`);
+      setTimelineEvents(data.events || []);
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setTimelineLoading(false);
+    }
+  };
 
   const saveSettings = async () => {
+    if (savingRules) return;
+    setSavingRules(true);
     try {
       await http.put(`/exams/${examId}/monitoring`, {
         monitoring: {
@@ -54,18 +132,24 @@ export default function ExamMonitor() {
           prohibitedList: settings.prohibitedList.split(",").map((s) => s.trim()).filter(Boolean),
         },
       });
+      invalidateCache("/exams");
       toast.success("Monitoring rules saved");
+      load();
     } catch (e) {
       toast.error(apiError(e));
+    } finally {
+      setSavingRules(false);
     }
   };
 
   const runSimulation = async () => {
+    if (busy) return;
     setBusy(true);
     try {
       const { data } = await http.post(`/exams/${examId}/security/simulate`, sim.sessionId ? sim : { type: sim.type, processName: sim.processName });
       toast.success(`${data.message} — risk ${data.riskScore} (${data.level})`, { duration: 6000 });
-      load();
+      invalidateCache("/security/alerts");
+      loadSessions();
     } catch (e) {
       toast.error(apiError(e));
     } finally {
@@ -77,7 +161,19 @@ export default function ExamMonitor() {
 
   return (
     <div data-testid="exam-monitor-page">
-      <PageHead title={`Live sessions — ${exam.title}`} subtitle="Candidate exam sessions with server-controlled timers and risk scores. Auto-refreshes every 15s." right={<Button variant="outline" size="sm" onClick={load} data-testid="refresh-sessions-button" className="gap-2"><RefreshCw className="h-4 w-4" /> Refresh</Button>} />
+      <PageHead
+        title={`Live sessions — ${exam.title}`}
+        subtitle="Candidate exam sessions with server-controlled timers and real-time risk scores."
+        right={
+          <div className="flex items-center gap-2">
+            <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${liveConnected ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-slate-200 bg-slate-50 text-slate-600"}`} data-testid="sse-status">
+              <Radio className={`h-3 w-3 ${liveConnected ? "animate-pulse" : ""}`} />
+              {liveConnected ? "Live stream" : "Reconnecting"}
+            </span>
+            <Button variant="outline" size="sm" onClick={load} data-testid="refresh-sessions-button" className="gap-2"><RefreshCw className="h-4 w-4" /> Refresh</Button>
+          </div>
+        }
+      />
 
       {sessions.length === 0 ? (
         <Empty icon={SlidersHorizontal} title="No exam sessions yet" hint="When candidates start this examination, live sessions appear here." />
@@ -90,24 +186,33 @@ export default function ExamMonitor() {
                 <TableHead>Status</TableHead>
                 <TableHead>Started</TableHead>
                 <TableHead>Server deadline</TableHead>
-                <TableHead>Risk</TableHead>
+                <TableHead>Risk (active / peak)</TableHead>
                 <TableHead>Alerts</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {sessions.map((s) => (
-                <TableRow key={s._id} data-testid={`session-row-${s._id}`}>
-                  <TableCell>
-                    <p className="font-medium">{s.candidate?.name}</p>
-                    <p className="text-xs text-muted-foreground">{s.candidate?.email}</p>
-                  </TableCell>
-                  <TableCell><StatusPill status={s.status} /></TableCell>
-                  <TableCell className="text-xs">{new Date(s.startedAt).toLocaleTimeString()}</TableCell>
-                  <TableCell className="text-xs">{new Date(s.endsAt).toLocaleTimeString()}</TableCell>
-                  <TableCell><RiskBadge level={s.riskScore >= 90 ? "critical" : s.riskScore >= 70 ? "high" : s.riskScore >= 40 ? "medium" : "low"} score={s.riskScore} /></TableCell>
-                  <TableCell>{s.alertsCount}</TableCell>
-                </TableRow>
-              ))}
+              {sessions.map((s) => {
+                const sid = s.id || s._id;
+                const level = riskLevelFor(s.riskScore, exam.monitoring?.thresholds);
+                return (
+                  <TableRow key={sid} data-testid={`session-row-${sid}`} className="cursor-pointer hover:bg-muted/50" onClick={() => openTimeline(s)}>
+                    <TableCell>
+                      <p className="font-medium">{s.candidate?.name}</p>
+                      <p className="text-xs text-muted-foreground">{s.candidate?.email}</p>
+                    </TableCell>
+                    <TableCell><StatusPill status={s.status} /></TableCell>
+                    <TableCell className="text-xs">{new Date(s.startedAt).toLocaleTimeString()}</TableCell>
+                    <TableCell className="text-xs">{new Date(s.endsAt).toLocaleTimeString()}</TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-2">
+                        <RiskBadge level={level} score={s.riskScore} />
+                        {s.peakRiskScore > s.riskScore && <span className="text-[11px] text-muted-foreground">peak {s.peakRiskScore}</span>}
+                      </div>
+                    </TableCell>
+                    <TableCell>{s.alertsCount}</TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         </div>
@@ -133,14 +238,19 @@ export default function ExamMonitor() {
               <Label>Session (optional — defaults to most recent active)</Label>
               <select data-testid="simulator-session-select" className="mt-1.5 w-full rounded-lg border bg-card px-3 py-2 text-sm" value={sim.sessionId} onChange={(e) => setSim((s) => ({ ...s, sessionId: e.target.value }))}>
                 <option value="">Latest active session</option>
-                {sessions.filter((x) => x.status === "active").map((x) => <option key={x._id} value={x._id}>{x.candidate?.email}</option>)}
+                {sessions.filter((x) => x.status === "active").map((x) => {
+                  const sid = x.id || x._id;
+                  return <option key={sid} value={sid}>{x.candidate?.email}</option>;
+                })}
               </select>
             </div>
             <div>
               <Label>Process name (evidence label)</Label>
               <input data-testid="simulator-process-input" className="mt-1.5 w-full rounded-lg border px-3 py-2 text-sm" value={sim.processName} onChange={(e) => setSim((s) => ({ ...s, processName: e.target.value }))} />
             </div>
-            <Button onClick={runSimulation} disabled={busy} data-testid="run-simulation-button" className="gap-2">{busy && <Loader2 /> } Inject simulated event</Button>
+            <Button onClick={runSimulation} disabled={busy} data-testid="run-simulation-button" className="gap-2">
+              {busy && <Loader2 className="h-4 w-4 animate-spin" />} Inject simulated event
+            </Button>
           </div>
         </div>
 
@@ -149,7 +259,7 @@ export default function ExamMonitor() {
             <SlidersHorizontal className="h-5 w-5 text-primary" />
             <h2 className="font-display font-semibold">Rule engine configuration</h2>
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">Weights are added per recorded event (capped at 5 per type, 15-minute window). Alerts fire at the medium threshold.</p>
+          <p className="mt-1 text-xs text-muted-foreground">Weights are added per recorded event (capped at 5 per type, 15-minute window, max 100). Alerts fire at the medium threshold.</p>
           <div className="mt-4 space-y-3">
             <div className="flex items-center gap-3 rounded-lg border p-3">
               <Switch checked={settings.fullscreenRequired} onCheckedChange={(v) => setSettings((s) => ({ ...s, fullscreenRequired: v }))} data-testid="fullscreen-required-switch" />
@@ -180,10 +290,41 @@ export default function ExamMonitor() {
               <input data-testid="prohibited-list-input" className="mt-1.5 w-full rounded-lg border px-3 py-2 font-mono text-xs" value={settings.prohibitedList} onChange={(e) => setSettings((s) => ({ ...s, prohibitedList: e.target.value }))} />
               <p className="mt-1 text-[11px] text-muted-foreground">A match is an indicator for review — never automatic proof of misconduct.</p>
             </div>
-            <Button onClick={saveSettings} data-testid="save-rules-button" className="gap-2"><Save className="h-4 w-4" /> Save rules</Button>
+            <Button onClick={saveSettings} disabled={savingRules} data-testid="save-rules-button" className="gap-2">
+              {savingRules ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} Save rules
+            </Button>
           </div>
         </div>
       </div>
+
+      <Dialog open={!!timelineSession} onOpenChange={(v) => !v && setTimelineSession(null)}>
+        <DialogContent className="max-h-[80vh] max-w-xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Clock className="h-4 w-4" /> Event timeline — {timelineSession?.candidate?.email}
+            </DialogTitle>
+          </DialogHeader>
+          {timelineLoading ? (
+            <div className="flex justify-center py-8"><Loader2 className="h-6 w-6 animate-spin text-primary" /></div>
+          ) : timelineEvents.length === 0 ? (
+            <p className="py-6 text-center text-sm text-muted-foreground">No security events recorded for this session.</p>
+          ) : (
+            <div className="space-y-2">
+              {timelineEvents.map((ev) => (
+                <div key={ev._id} className="flex items-center justify-between rounded-lg border px-3 py-2 text-xs">
+                  <div>
+                    <span className="font-semibold capitalize">{String(ev.type).replace(/_/g, " ")}</span>
+                    <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-[10px] uppercase">{ev.source}</span>
+                    {ev.meta?.processName && <span className="ml-2 text-muted-foreground">({ev.meta.processName})</span>}
+                    {ev.meta?.detail && <span className="ml-2 text-muted-foreground">({ev.meta.detail})</span>}
+                  </div>
+                  <span className="text-muted-foreground">{new Date(ev.occurredAt).toLocaleTimeString()}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

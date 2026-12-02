@@ -1,52 +1,68 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
-import http, { apiError } from "@/utils/api";
+import http, { apiError, BACKEND_URL, cachedGet, invalidateCache } from "@/utils/api";
 import { RiskBadge, StatusPill } from "@/components/bits";
 import { Button } from "@/components/ui/button";
-import { Radar, ShieldAlert, RefreshCw } from "lucide-react";
+import { Radar, ShieldAlert, RefreshCw, Loader2 } from "lucide-react";
 
 const REVIEW_STATES = ["new", "under_review", "resolved", "inconclusive"];
 
 export default function AlertsConsole() {
-  const [alerts, setAlerts] = useState([]);
+  const [alerts, setAlerts] = useState(null);
   const [exams, setExams] = useState([]);
   const [examFilter, setExamFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [selected, setSelected] = useState(null);
+  const [reviewing, setReviewing] = useState(false);
 
-  const load = useCallback(() => {
+  const load = useCallback((force = false) => {
     const params = new URLSearchParams();
     if (examFilter) params.set("examId", examFilter);
     if (statusFilter) params.set("status", statusFilter);
-    http
-      .get(`/security/alerts?${params.toString()}`)
+    const url = `/security/alerts${params.toString() ? `?${params.toString()}` : ""}`;
+    cachedGet(url, { ttlMs: 8000, force })
       .then(({ data }) => setAlerts(data.alerts))
       .catch((e) => toast.error(apiError(e)));
   }, [examFilter, statusFilter]);
 
   useEffect(() => {
-    http.get("/exams").then(({ data }) => setExams(data.exams)).catch(() => {});
+    cachedGet("/exams", { ttlMs: 20000 }).then(({ data }) => setExams(data.exams)).catch(() => {});
   }, []);
 
-  useEffect(load, [load]);
+  useEffect(() => { load(true); }, [load]);
+
+  // Real-time SSE stream so newly flagged alerts appear immediately without manual polling.
+  useEffect(() => {
+    const url = `${BACKEND_URL}/api/security/stream${examFilter ? `?examId=${encodeURIComponent(examFilter)}` : ""}`;
+    const es = new EventSource(url, { withCredentials: true });
+    const onUpdate = () => load(true);
+    es.addEventListener("alert_update", onUpdate);
+    es.addEventListener("alert_reviewed", onUpdate);
+    return () => es.close();
+  }, [examFilter, load]);
 
   const review = async (alertId, status) => {
+    if (reviewing) return;
+    setReviewing(true);
     try {
       await http.post(`/security/alerts/${alertId}/review`, {
         status,
         note: status === "under_review" ? "Review started" : undefined,
       });
       toast.success(`Alert marked ${status.replace("_", " ")}`);
-      load();
-      if (selected) setSelected(null);
+      invalidateCache("/security/alerts");
+      invalidateCache("/exams");
+      load(true);
+      setSelected(null);
     } catch (e) {
       toast.error(apiError(e));
+    } finally {
+      setReviewing(false);
     }
   };
 
   return (
     <div className="mx-auto max-w-7xl py-2" data-testid="alerts-console">
-      {/* Header matching "My examinations" */}
       <div className="mb-8 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1
@@ -63,7 +79,7 @@ export default function AlertsConsole() {
 
         <Button
           size="sm"
-          onClick={load}
+          onClick={() => load(true)}
           data-testid="alerts-refresh-button"
           className="gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-blue-700"
         >
@@ -71,7 +87,6 @@ export default function AlertsConsole() {
         </Button>
       </div>
 
-      {/* Filters */}
       <div className="mb-6 flex flex-wrap gap-3">
         <select
           data-testid="alert-exam-filter"
@@ -102,8 +117,11 @@ export default function AlertsConsole() {
         </select>
       </div>
 
-      {/* Empty state or Alert List + Detail Panel */}
-      {alerts.length === 0 ? (
+      {alerts === null ? (
+        <div className="space-y-3" data-testid="alerts-loading">
+          {[0, 1, 2].map((i) => <div key={i} className="h-28 animate-pulse rounded-xl border bg-white" />)}
+        </div>
+      ) : alerts.length === 0 ? (
         <div
           className="flex flex-col items-center justify-center gap-3 rounded-xl border border-slate-200 bg-white py-16 text-center shadow-2xs"
           data-testid="no-alerts"
@@ -119,7 +137,6 @@ export default function AlertsConsole() {
         </div>
       ) : (
         <div className="grid gap-5 lg:grid-cols-5">
-          {/* Left column: Alert cards */}
           <div className="space-y-3 lg:col-span-3">
             {alerts.map((a) => (
               <button
@@ -146,13 +163,12 @@ export default function AlertsConsole() {
                   {a.candidateId?.email || "candidate"} — {a.examId?.title}
                 </p>
                 <p className="mt-1 text-xs text-slate-500">
-                  {new Date(a.createdAt).toLocaleString()} · category: {a.category.replace(/_/g, " ")}
+                  {new Date(a.createdAt).toLocaleString()} · category: {String(a.category || "mixed").replace(/_/g, " ")}
                 </p>
               </button>
             ))}
           </div>
 
-          {/* Right column: Selected alert details */}
           <div className="lg:col-span-2">
             {selected ? (
               <div
@@ -187,7 +203,7 @@ export default function AlertsConsole() {
                       className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-700"
                     >
                       <span className="font-medium">
-                        {e.type.replace(/_/g, " ")}
+                        {String(e.eventType || e.type || "event").replace(/_/g, " ")}
                         {e.meta?.processName ? ` — ${e.meta.processName}` : ""}
                       </span>
                       <span className="text-slate-400">{new Date(e.at).toLocaleTimeString()}</span>
@@ -223,10 +239,12 @@ export default function AlertsConsole() {
                       key={s}
                       variant="outline"
                       size="sm"
-                      className="rounded-lg border-slate-200 bg-white text-xs font-medium capitalize text-slate-700 hover:bg-slate-50 hover:text-slate-900"
+                      disabled={reviewing}
+                      className="gap-1.5 rounded-lg border-slate-200 bg-white text-xs font-medium capitalize text-slate-700 hover:bg-slate-50 hover:text-slate-900"
                       data-testid={`review-${s}-button`}
                       onClick={() => review(selected._id, s)}
                     >
+                      {reviewing && <Loader2 className="h-3 w-3 animate-spin" />}
                       {s.replace("_", " ")}
                     </Button>
                   ))}

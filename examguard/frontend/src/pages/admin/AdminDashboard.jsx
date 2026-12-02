@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
-import http, { apiError } from "@/utils/api";
+import http, { apiError, cachedGet, invalidateCache } from "@/utils/api";
 import { PageHead, Stat, StatusPill, RiskBadge } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -8,26 +8,38 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CheckCircle2, XCircle, Building2, ScrollText, Radar } from "lucide-react";
 
 export default function AdminDashboard() {
+  const [tab, setTab] = useState("overview");
   const [overview, setOverview] = useState(null);
-  const [companies, setCompanies] = useState([]);
-  const [users, setUsers] = useState([]);
-  const [logs, setLogs] = useState([]);
-  const [alerts, setAlerts] = useState([]);
+  const [companies, setCompanies] = useState(null);
+  const [users, setUsers] = useState(null);
+  const [logs, setLogs] = useState(null);
+  const [alerts, setAlerts] = useState(null);
 
-  const load = useCallback(() => {
-    http.get("/admin/overview").then(({ data }) => setOverview(data)).catch((e) => toast.error(apiError(e)));
-    http.get("/admin/companies").then(({ data }) => setCompanies(data.companies)).catch((e) => toast.error(apiError(e)));
-    http.get("/admin/users").then(({ data }) => setUsers(data.users)).catch((e) => toast.error(apiError(e)));
-    http.get("/admin/audit-logs").then(({ data }) => setLogs(data.logs)).catch((e) => toast.error(apiError(e)));
-    http.get("/admin/alerts").then(({ data }) => setAlerts(data.alerts)).catch((e) => toast.error(apiError(e)));
+  const loadTab = useCallback((t, force = false) => {
+    if (t === "overview") {
+      cachedGet("/admin/overview", { ttlMs: 15000, force }).then(({ data }) => setOverview(data)).catch((e) => toast.error(apiError(e)));
+    } else if (t === "companies") {
+      cachedGet("/admin/companies", { ttlMs: 20000, force }).then(({ data }) => setCompanies(data.companies)).catch((e) => toast.error(apiError(e)));
+    } else if (t === "users") {
+      cachedGet("/admin/users", { ttlMs: 20000, force }).then(({ data }) => setUsers(data.users)).catch((e) => toast.error(apiError(e)));
+    } else if (t === "alerts") {
+      cachedGet("/admin/alerts", { ttlMs: 15000, force }).then(({ data }) => setAlerts(data.alerts)).catch((e) => toast.error(apiError(e)));
+    } else if (t === "audit") {
+      cachedGet("/admin/audit-logs", { ttlMs: 15000, force }).then(({ data }) => setLogs(data.logs)).catch((e) => toast.error(apiError(e)));
+    }
   }, []);
-  useEffect(load, [load]);
+
+  useEffect(() => {
+    loadTab(tab);
+  }, [tab, loadTab]);
 
   const setCompanyStatus = async (id, status) => {
     try {
       await http.post(`/admin/companies/${id}/verify`, { status });
       toast.success(status === "verified" ? "Company verified — they can now publish exams" : `Company marked ${status}`);
-      load();
+      invalidateCache("/admin/");
+      loadTab("companies", true);
+      loadTab("overview", true);
     } catch (e) {
       toast.error(apiError(e));
     }
@@ -37,7 +49,7 @@ export default function AdminDashboard() {
     <div data-testid="admin-dashboard">
       <PageHead title="Platform administration" subtitle="Company verification, platform activity and audit trail. Sensitive access is audit-logged." />
 
-      <Tabs defaultValue="overview" data-testid="admin-tabs">
+      <Tabs value={tab} onValueChange={setTab} data-testid="admin-tabs">
         <TabsList>
           <TabsTrigger value="overview" data-testid="admin-tab-overview">Overview</TabsTrigger>
           <TabsTrigger value="companies" data-testid="admin-tab-companies">Companies</TabsTrigger>
@@ -74,7 +86,7 @@ export default function AdminDashboard() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {companies.map((c) => (
+                {(companies || []).map((c) => (
                   <TableRow key={c._id} data-testid={`company-row-${c.name}`}>
                     <TableCell className="font-medium"><span className="flex items-center gap-2"><Building2 className="h-4 w-4 text-muted-foreground" />{c.name}</span></TableCell>
                     <TableCell className="text-sm">{c.ownerUserId?.email} {c.ownerUserId?.emailVerified ? <CheckCircle2 className="inline h-3.5 w-3.5 text-emerald-500" /> : <XCircle className="inline h-3.5 w-3.5 text-amber-500" />}</TableCell>
@@ -97,7 +109,7 @@ export default function AdminDashboard() {
                 <TableRow><TableHead>Email</TableHead><TableHead>Role</TableHead><TableHead>Company</TableHead><TableHead>Joined</TableHead></TableRow>
               </TableHeader>
               <TableBody>
-                {users.map((u) => (
+                {(users || []).map((u) => (
                   <TableRow key={u._id} data-testid={`user-row-${u.email}`}>
                     <TableCell className="font-medium">{u.email}</TableCell>
                     <TableCell className="capitalize">{u.role}</TableCell>
@@ -113,8 +125,8 @@ export default function AdminDashboard() {
         <TabsContent value="alerts" className="mt-6">
           <p className="mb-4 flex items-center gap-2 text-xs text-muted-foreground" data-testid="admin-alerts-note"><Radar className="h-4 w-4" /> High-level alert overview for abuse investigation. Viewing this page is audit-logged.</p>
           <div className="space-y-2" data-testid="admin-alerts-list">
-            {alerts.length === 0 && <p className="py-8 text-center text-sm text-muted-foreground">No alerts on the platform yet.</p>}
-            {alerts.map((a) => (
+            {(alerts || []).length === 0 && <p className="py-8 text-center text-sm text-muted-foreground">No alerts on the platform yet.</p>}
+            {(alerts || []).map((a) => (
               <div key={a._id} className="flex flex-wrap items-center gap-3 rounded-xl border bg-card p-4" data-testid={`admin-alert-${a._id}`}>
                 <RiskBadge level={a.riskLevel} score={a.riskScore} />
                 <StatusPill status={a.status} />
@@ -132,7 +144,7 @@ export default function AdminDashboard() {
                 <TableRow><TableHead>Time</TableHead><TableHead>Actor</TableHead><TableHead>Action</TableHead><TableHead>Target</TableHead><TableHead>IP</TableHead></TableRow>
               </TableHeader>
               <TableBody>
-                {logs.map((l) => (
+                {(logs || []).map((l) => (
                   <TableRow key={l._id} data-testid={`audit-row-${l._id}`}>
                     <TableCell className="whitespace-nowrap text-xs">{new Date(l.at).toLocaleString()}</TableCell>
                     <TableCell className="text-xs">{l.actorEmail} <span className="text-muted-foreground">({l.actorRole})</span></TableCell>

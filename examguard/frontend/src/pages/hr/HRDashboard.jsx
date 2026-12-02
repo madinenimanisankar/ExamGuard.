@@ -1,18 +1,30 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
-import http, { apiError } from "@/utils/api";
+import http, { apiError, cachedGet, getCachedSync } from "@/utils/api";
 import { useAuth } from "@/context/AuthContext";
-import { PageHead, Stat, StatusPill, Empty } from "@/components/bits";
+import { PageHead, StatusPill, Empty } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Plus, ClipboardList, Radar, Users, FileText, Mail } from "lucide-react";
 
 export default function HRDashboard() {
   const { user, company } = useAuth();
-  const [exams, setExams] = useState(null);
+  const [exams, setExams] = useState(() => getCachedSync("/exams", 60000)?.exams || null);
 
   useEffect(() => {
-    http.get("/exams").then(({ data }) => setExams(data.exams)).catch((e) => toast.error(apiError(e)));
+    let active = true;
+    cachedGet("/exams", { ttlMs: 10000 })
+      .then(({ data, fromCache }) => {
+        if (!active) return;
+        setExams(data.exams);
+        if (fromCache) {
+          cachedGet("/exams", { force: true }).then((fresh) => {
+            if (active) setExams(fresh.data.exams);
+          }).catch(() => {});
+        }
+      })
+      .catch((e) => toast.error(apiError(e)));
+    return () => { active = false; };
   }, []);
 
   const resendVerification = async () => {
@@ -49,7 +61,17 @@ export default function HRDashboard() {
       )}
 
       {!exams ? (
-        <p className="py-16 text-center text-sm text-muted-foreground" data-testid="hr-dashboard-loading">Loading examinations…</p>
+        <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3" data-testid="hr-dashboard-loading">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="h-52 animate-pulse rounded-xl border bg-card p-5">
+              <div className="h-5 w-2/3 rounded bg-muted" />
+              <div className="mt-2 h-3 w-1/3 rounded bg-muted" />
+              <div className="mt-5 grid grid-cols-4 gap-2">
+                {[0, 1, 2, 3].map((j) => <div key={j} className="h-14 rounded-lg bg-muted" />)}
+              </div>
+            </div>
+          ))}
+        </div>
       ) : exams.length === 0 ? (
         <Empty
           icon={ClipboardList}

@@ -29,5 +29,6 @@ const submissionSchema = new Schema(
 );
 
 submissionSchema.index({ sessionId: 1, questionId: 1 }, { unique: true });
+submissionSchema.index({ examId: 1, sessionId: 1 });
 
 module.exports = mongoose.model('Submission', submissionSchema);

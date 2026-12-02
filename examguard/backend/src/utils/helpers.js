@@ -64,4 +64,15 @@ async function logAudit(req, action, { targetType, targetId, meta } = {}) {
   }
 }
 
-module.exports = { HttpError, asyncHandler, sha256, randomToken, maskEmail, isEmail, escapeHtml, csvEscape, logAudit, baseUrl };
+// Non-blocking audit logger for hot endpoints so DB round-trips do not stall API responses.
+function logAuditAsync(req, action, opts = {}) {
+  const snapshot = {
+    user: req.user ? { _id: req.user._id, email: req.user.email, role: req.user.role } : null,
+    ip: req.ip || '',
+  };
+  setImmediate(() => {
+    logAudit(snapshot, action, opts);
+  });
+}
+
+module.exports = { HttpError, asyncHandler, sha256, randomToken, maskEmail, isEmail, escapeHtml, csvEscape, logAudit, logAuditAsync, baseUrl };

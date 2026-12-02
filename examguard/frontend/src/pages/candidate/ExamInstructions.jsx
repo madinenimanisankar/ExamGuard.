@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import http, { apiError } from "@/utils/api";
+import { apiError, cachedGet } from "@/utils/api";
 import { PageHead, StatusPill } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { ClipboardList, Timer, ShieldAlert, PlayCircle } from "lucide-react";
@@ -12,7 +12,7 @@ export default function ExamInstructions() {
   const [reg, setReg] = useState(null);
 
   useEffect(() => {
-    http.get("/attempts/my").then(({ data }) => {
+    cachedGet("/attempts/my", { ttlMs: 30000 }).then(({ data }) => {
       const found = data.registrations.find((r) => r.exam.id === examId);
       if (!found) navigate("/candidate");
       else setReg(found);

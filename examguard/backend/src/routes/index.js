@@ -62,10 +62,13 @@ router.post('/exams/:examId/invitations/:id/revoke', invitations.revoke);
 router.post('/exams/:examId/security/simulate', security.simulate);
 // Layer A/C: candidate browser events
 router.post('/security/events', eventLimiter, requireAuth, requireRole('candidate'), security.postEvent);
+router.post('/security/events/batch', eventLimiter, requireAuth, requireRole('candidate'), security.postBatch);
+router.get('/security/stream', requireAuth, requireHr, security.stream);
 router.get('/security/alerts', requireAuth, requireHr, security.alerts);
 router.get('/security/alerts/:id', requireAuth, requireHr, security.alertDetail);
 router.post('/security/alerts/:id/review', requireAuth, requireHr, security.review);
 router.get('/security/sessions', requireAuth, requireHr, security.sessions);
+router.get('/security/sessions/:sessionId/events', requireAuth, requireHr, security.sessionEvents);
 
 // ---- Results ----
 router.get('/results/exams/:examId', requireAuth, requireHr, scopedExam, results.forExam);

@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { ShieldCheck, Loader2 } from "lucide-react";
-import http, { apiError } from "@/utils/api";
+import http, { apiError, invalidateCache } from "@/utils/api";
 import { useAuth } from "@/context/AuthContext";
 
 export default function Login() {
@@ -12,11 +12,22 @@ export default function Login() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  // Warm dashboard route chunks in idle time while user types credentials.
+  useEffect(() => {
+    const id = setTimeout(() => {
+      import("@/pages/hr/HRDashboard").catch(() => {});
+      import("@/pages/candidate/CandidateDashboard").catch(() => {});
+    }, 300);
+    return () => clearTimeout(id);
+  }, []);
+
   const submit = async (e) => {
     e.preventDefault();
+    if (busy) return;
     setError("");
     setBusy(true);
     try {
+      invalidateCache();
       const { data } = await http.post("/auth/login", form);
       setUser(data.user);
       setCompany(data.company);
@@ -53,7 +64,7 @@ export default function Login() {
             </div>
             {error && <p className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive" data-testid="login-error">{error}</p>}
             <button type="submit" disabled={busy} data-testid="login-submit" className="flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 py-3 text-sm font-semibold text-primary-foreground hover:bg-primary/90 disabled:opacity-60">
-              {busy && <Loader2 className="h-4 w-4 animate-spin" />} Log in
+              {busy && <Loader2 className="h-4 w-4 animate-spin" />} {busy ? "Signing in…" : "Log in"}
             </button>
           </form>
           <div className="mt-4 flex items-center justify-between text-sm">

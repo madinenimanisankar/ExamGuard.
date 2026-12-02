@@ -7,7 +7,8 @@ const Registration = require('../models/Registration');
 const User = require('../models/User');
 const mailer = require('../services/mailer');
 const env = require('../config/env');
-const { HttpError, asyncHandler, sha256, randomToken, isEmail, logAudit, baseUrl } = require('../utils/helpers');
+const cache = require('../utils/cache');
+const { HttpError, asyncHandler, sha256, randomToken, isEmail, logAudit, logAuditAsync, baseUrl } = require('../utils/helpers');
 const { setAuthCookies, clearAuthCookies, requireAuth } = require('../middleware/auth');
 
 const PASSWORD_RULE = /^(?=.*[A-Za-z])(?=.*\d).{8,}$/;
@@ -16,16 +17,21 @@ const publicUser = (u) => ({ id: u._id, name: u.name, email: u.email, role: u.ro
 
 async function companySummary(id) {
   if (!id) return null;
-  const c = await Company.findById(id);
-  return c ? { id: c._id, name: c.name, status: c.status } : null;
+  const key = `company:${id}`;
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  const c = await Company.findById(id).select('_id name status').lean();
+  const summary = c ? { id: c._id, name: c.name, status: c.status } : null;
+  return cache.set(key, summary, 15000);
 }
 
 async function checkLock(req, email) {
   const key = `${req.ip}:${email}`;
-  const rec = await LoginAttempt.findOne({ identifier: key });
+  const rec = await LoginAttempt.findOne({ identifier: key }).select('lockedUntil count').lean();
   if (rec?.lockedUntil && rec.lockedUntil > new Date()) {
     throw new HttpError(429, 'Too many failed attempts. Please try again in a few minutes.');
   }
+  return Boolean(rec);
 }
 
 async function registerFailedAttempt(req, email) {
@@ -93,17 +99,21 @@ exports.verifyEmail = asyncHandler(async (req, res) => {
   user.verificationTokenHash = null;
   user.verificationExpires = null;
   await user.save();
+  cache.del(`user:${user._id}`);
   await logAudit(req, 'auth.email.verified', { targetType: 'user', targetId: user._id });
   res.json({ message: 'Email verified successfully', user: publicUser(user) });
 });
 
 exports.resendVerification = asyncHandler(async (req, res) => {
   if (req.user.emailVerified) return res.json({ message: 'Email is already verified' });
+  const user = await User.findById(req.user._id);
+  if (!user) throw new HttpError(404, 'Account not found');
   const rawToken = randomToken();
-  req.user.verificationTokenHash = sha256(rawToken);
-  req.user.verificationExpires = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  await req.user.save();
-  const sent = await mailer.sendVerificationEmail(req.user, rawToken);
+  user.verificationTokenHash = sha256(rawToken);
+  user.verificationExpires = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  await user.save();
+  cache.del(`user:${user._id}`);
+  const sent = await mailer.sendVerificationEmail(user, rawToken);
   res.json({ message: sent.ok ? 'Verification email sent' : 'Email sending unavailable — use the debug link', ...(sent.reason === 'console' ? { debugVerifyUrl: `${env.appBaseUrl}/verify-email?token=${rawToken}` } : {}) });
 });
 
@@ -170,16 +180,23 @@ exports.login = asyncHandler(async (req, res) => {
   const { email, password } = req.body || {};
   if (!isEmail(email) || !password) throw new HttpError(400, 'Email and password are required');
   const normalizedEmail = String(email).toLowerCase().trim();
-  await checkLock(req, normalizedEmail);
-  const user = await User.findOne({ email: normalizedEmail }).select('+passwordHash');
+  const [hadFailedAttempt, user] = await Promise.all([
+    checkLock(req, normalizedEmail),
+    User.findOne({ email: normalizedEmail }).select('+passwordHash').lean(),
+  ]);
   if (!user || !(await bcrypt.compare(String(password), user.passwordHash))) {
     await registerFailedAttempt(req, normalizedEmail);
     throw new HttpError(401, 'Invalid email or password');
   }
-  await LoginAttempt.findOneAndDelete({ identifier: `${req.ip}:${normalizedEmail}` });
-  setAuthCookies(res, user);
-  await logAudit(req, 'auth.login', { targetType: 'user', targetId: user._id });
-  res.json({ user: publicUser(user), company: await companySummary(user.companyId) });
+  if (hadFailedAttempt) {
+    LoginAttempt.deleteOne({ identifier: `${req.ip}:${normalizedEmail}` }).catch(() => {});
+  }
+  const { passwordHash: _ph, ...safeUser } = user;
+  cache.set(`user:${user._id}`, safeUser, 10000);
+  const company = await companySummary(user.companyId);
+  setAuthCookies(res, safeUser);
+  logAuditAsync(req, 'auth.login', { targetType: 'user', targetId: user._id });
+  res.json({ user: publicUser(safeUser), company });
 });
 
 exports.refresh = asyncHandler(async (req, res) => {
@@ -206,7 +223,7 @@ function jwtVerifyRefresh(token) {
 
 exports.logout = asyncHandler(async (req, res) => {
   clearAuthCookies(res);
-  await logAudit(req, 'auth.logout', {});
+  logAuditAsync(req, 'auth.logout', {});
   res.json({ message: 'Logged out' });
 });
 

@@ -12,11 +12,15 @@ const sessionSchema = new Schema(
     submittedAt: { type: Date, default: null },
     lastActivityAt: { type: Date, default: null },
     riskScore: { type: Number, default: 0 },
+    peakRiskScore: { type: Number, default: 0 },
     alertsCount: { type: Number, default: 0 },
   },
   { timestamps: true }
 );
 
 sessionSchema.index({ examId: 1, candidateId: 1 }, { unique: true });
+sessionSchema.index({ candidateId: 1 });
+sessionSchema.index({ examId: 1, status: 1 });
+sessionSchema.index({ startedAt: -1 });
 
 module.exports = mongoose.model('ExamSession', sessionSchema);

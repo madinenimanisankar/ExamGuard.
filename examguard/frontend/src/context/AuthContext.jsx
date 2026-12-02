@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import http from "@/utils/api";
 
 const AuthContext = createContext({ user: undefined, company: null, loading: true });
@@ -17,7 +17,12 @@ export function AuthProvider({ children }) {
       .catch(() => setUser(null));
   }, []);
 
-  return <AuthContext.Provider value={{ user, company, setUser, setCompany, loading: user === undefined }}>{children}</AuthContext.Provider>;
+  const value = useMemo(
+    () => ({ user, company, setUser, setCompany, loading: user === undefined }),
+    [user, company]
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
 export const useAuth = () => useContext(AuthContext);

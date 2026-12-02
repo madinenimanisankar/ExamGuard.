@@ -1,28 +1,29 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState, useEffect } from "react";
 import { useParams } from "react-router-dom";
 import { toast } from "sonner";
-import http, { apiError } from "@/utils/api";
+import http, { apiError, cachedGet, invalidateCache } from "@/utils/api";
 import { PageHead, StatusPill, Empty, Stat } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
-import { Download, Megaphone, PenLine } from "lucide-react";
-
-const BACKEND = process.env.REACT_APP_BACKEND_URL;
-const fmt = (d) => (d ? new Date(d).toLocaleString() : "—");
+import { Download, Megaphone, PenLine, Loader2 } from "lucide-react";
 
 export default function ExamResults() {
   const { examId } = useParams();
   const [exam, setExam] = useState(null);
   const [rows, setRows] = useState([]);
-  const [detail, setDetail] = useState(null); // session detail for manual scoring
+  const [detail, setDetail] = useState(null);
+  const [downloading, setDownloading] = useState(false);
+  const [scoringSub, setScoringSub] = useState(null); // { id, marks, value, feedback }
+  const [savingScore, setSavingScore] = useState(false);
 
-  const load = useCallback(() => {
-    http.get(`/exams/${examId}`).then(({ data }) => setExam(data.exam)).catch((e) => toast.error(apiError(e)));
-    http.get(`/results/exams/${examId}`).then(({ data }) => { setExam(data.exam); setRows(data.rows); }).catch((e) => toast.error(apiError(e)));
+  const load = useCallback((force = false) => {
+    cachedGet(`/results/exams/${examId}`, { ttlMs: 10000, force })
+      .then(({ data }) => { setExam(data.exam); setRows(data.rows); })
+      .catch((e) => toast.error(apiError(e)));
   }, [examId]);
-  useEffect(load, [load]);
+  useEffect(() => { load(false); }, [load]);
 
   const openSession = async (sessionId) => {
     try {
@@ -33,21 +34,49 @@ export default function ExamResults() {
     }
   };
 
-  const score = async (submissionId, marks) => {
-    const raw = window.prompt(`Score for this descriptive answer (0 - ${marks}):`, "0");
-    if (raw == null) return;
-    const value = Number(raw);
-    if (!Number.isFinite(value) || value < 0 || value > marks) {
-      toast.error(`Score must be between 0 and ${marks}`);
+  const submitScore = async (e) => {
+    e.preventDefault();
+    if (!scoringSub || savingScore) return;
+    const value = Number(scoringSub.value);
+    if (!Number.isFinite(value) || value < 0 || value > scoringSub.marks) {
+      toast.error(`Score must be between 0 and ${scoringSub.marks}`);
       return;
     }
+    setSavingScore(true);
     try {
-      await http.put(`/results/submissions/${submissionId}`, { score: value, feedback: "Manually reviewed" });
+      await http.put(`/results/submissions/${scoringSub.id}`, {
+        score: value,
+        feedback: scoringSub.feedback || "Manually reviewed",
+      });
       toast.success("Score saved");
+      setScoringSub(null);
+      invalidateCache(`/results/exams/${examId}`);
       if (detail) openSession(detail.session._id);
-      load();
+      load(true);
+    } catch (err) {
+      toast.error(apiError(err));
+    } finally {
+      setSavingScore(false);
+    }
+  };
+
+  const downloadCsv = async () => {
+    if (downloading) return;
+    setDownloading(true);
+    try {
+      const resp = await http.get(`/results/exams/${examId}/csv`, { responseType: "blob" });
+      const url = URL.createObjectURL(new Blob([resp.data], { type: "text/csv" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `examguard-results-${examId}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
     } catch (e) {
       toast.error(apiError(e));
+    } finally {
+      setDownloading(false);
     }
   };
 
@@ -55,7 +84,8 @@ export default function ExamResults() {
     try {
       await http.put(`/results/exams/${examId}/release`);
       toast.success("Results released to candidates");
-      load();
+      invalidateCache(`/results/exams/${examId}`);
+      load(true);
     } catch (e) {
       toast.error(apiError(e));
     }
@@ -72,9 +102,9 @@ export default function ExamResults() {
         subtitle="Scores are computed by the backend. Academic scores and security-review indicators are kept separate."
         right={
           <div className="flex gap-2">
-            <a href={`${BACKEND}/api/results/exams/${examId}/csv`} data-testid="download-csv-button">
-              <Button variant="outline" className="gap-2"><Download className="h-4 w-4" /> CSV</Button>
-            </a>
+            <Button variant="outline" onClick={downloadCsv} disabled={downloading} data-testid="download-csv-button" className="gap-2">
+              {downloading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />} CSV
+            </Button>
             {exam.resultVisibility === "manual" && !exam.resultsReleased && (
               <Button onClick={release} data-testid="release-results-button" className="gap-2"><Megaphone className="h-4 w-4" /> Release results</Button>
             )}
@@ -151,7 +181,13 @@ export default function ExamResults() {
                       <p className="mt-2 whitespace-pre-wrap rounded bg-muted p-3 text-sm" data-testid="descriptive-answer">{s.answer?.text || "(no answer)"}</p>
                       {s.question?.modelAnswer && <p className="mt-2 text-xs text-muted-foreground">Model answer: {s.question.modelAnswer}</p>}
                       {s.status === "pending_review" && (
-                        <Button size="sm" variant="outline" className="mt-2 gap-2" data-testid="score-descriptive-button" onClick={() => score(s.id, s.question.marks)}>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="mt-2 gap-2"
+                          data-testid="score-descriptive-button"
+                          onClick={() => setScoringSub({ id: s.id, marks: s.question.marks, value: String(s.score ?? 0), feedback: "Manually reviewed" })}
+                        >
                           <PenLine className="h-4 w-4" /> Score this answer
                         </Button>
                       )}
@@ -169,6 +205,43 @@ export default function ExamResults() {
                 </div>
               ))}
             </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!scoringSub} onOpenChange={(v) => !v && setScoringSub(null)}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader><DialogTitle>Score descriptive answer</DialogTitle></DialogHeader>
+          {scoringSub && (
+            <form onSubmit={submitScore} className="space-y-4">
+              <div>
+                <Label>Score (0 – {scoringSub.marks})</Label>
+                <input
+                  type="number"
+                  min={0}
+                  max={scoringSub.marks}
+                  step="0.5"
+                  required
+                  className="mt-1.5 w-full rounded-lg border px-3 py-2 text-sm"
+                  value={scoringSub.value}
+                  onChange={(e) => setScoringSub((x) => ({ ...x, value: e.target.value }))}
+                />
+              </div>
+              <div>
+                <Label>Reviewer feedback</Label>
+                <input
+                  className="mt-1.5 w-full rounded-lg border px-3 py-2 text-sm"
+                  value={scoringSub.feedback}
+                  onChange={(e) => setScoringSub((x) => ({ ...x, feedback: e.target.value }))}
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button type="button" variant="outline" onClick={() => setScoringSub(null)}>Cancel</Button>
+                <Button type="submit" disabled={savingScore} className="gap-2">
+                  {savingScore && <Loader2 className="h-4 w-4 animate-spin" />} Save score
+                </Button>
+              </div>
+            </form>
           )}
         </DialogContent>
       </Dialog>

@@ -90,8 +90,12 @@ export default function Landing() {
           <div className="relative hidden lg:block">
             <div className="overflow-hidden rounded-2xl border shadow-2xl">
               <img
-                src="https://images.unsplash.com/photo-1707670467256-895dd77f54ac?crop=entropy&cs=srgb&fm=jpg&q=85"
+                src="https://images.unsplash.com/photo-1707670467256-895dd77f54ac?auto=format&fit=crop&w=960&q=80"
                 alt="Candidate taking an online examination"
+                width={800}
+                height={600}
+                fetchPriority="high"
+                decoding="async"
                 className="aspect-[4/3] w-full object-cover"
                 data-testid="landing-hero-image"
               />

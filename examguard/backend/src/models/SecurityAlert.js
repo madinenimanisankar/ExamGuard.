@@ -23,4 +23,9 @@ const alertSchema = new Schema(
   { timestamps: true }
 );
 
+alertSchema.index({ companyId: 1, createdAt: -1 });
+alertSchema.index({ companyId: 1, status: 1, createdAt: -1 });
+alertSchema.index({ sessionId: 1, status: 1 });
+alertSchema.index({ examId: 1, status: 1 });
+
 module.exports = mongoose.model('SecurityAlert', alertSchema);
