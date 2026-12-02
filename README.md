@@ -3,7 +3,6 @@ Smart Online Assessments. Intelligent Security. Trusted Results.
 ExamGuard is a web-based examination conducting platform for companies and HR teams, with configurable security monitoring, a rule-based (explainable) behavioral analysis engine, and a human review workflow for suspicious-activity alerts.
 
 Core principle: detect suspicious behavior, not just suspicious applications. Technical detections are treated as contextual signals — never as automatic proof of misconduct.
-
 Honest scope (please read before your demonstration)
 
 A normal web browser cannot reliably enumerate the processes running on a candidate's computer. Browser monitoring (Layer A) records tab visibility, focus and full-screen changes only.
