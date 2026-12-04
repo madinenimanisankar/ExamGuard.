@@ -10,7 +10,9 @@ const mediaCaptureSchema = new Schema(
     kind: { type: String, enum: ['snapshot', 'video', 'audio'], required: true },
     mimeType: { type: String, required: true, maxlength: 80 },
     trigger: { type: String, default: 'periodic', maxlength: 60 },
-    dataUrl: { type: String, required: true, maxlength: 750000 },
+    storageProvider: { type: String, enum: ['mongodb', 's3'], default: 'mongodb' },
+    dataUrl: { type: String, default: '', maxlength: 750000 },
+    objectUrl: { type: String, default: '', maxlength: 1000 },
     capturedAt: { type: Date, default: Date.now },
   },
   { timestamps: true }

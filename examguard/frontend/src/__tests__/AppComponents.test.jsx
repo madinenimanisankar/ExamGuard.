@@ -17,10 +17,10 @@ jest.mock("@/utils/api", () => {
     __esModule: true,
     ...actual,
     default: {
-      get: jest.fn(),
-      post: jest.fn(),
-      put: jest.fn(),
-      delete: jest.fn(),
+      get: jest.fn(() => Promise.resolve({ data: {} })),
+      post: jest.fn(() => Promise.resolve({ data: {} })),
+      put: jest.fn(() => Promise.resolve({ data: {} })),
+      delete: jest.fn(() => Promise.resolve({ data: {} })),
     },
     cachedGet: jest.fn(),
     getCachedSync: jest.fn(() => null),
@@ -44,6 +44,10 @@ jest.mock("react-router-dom", () => {
 describe("ExamGuard Frontend Component & Auth Tests", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    http.get.mockResolvedValue({ data: {} });
+    http.post.mockResolvedValue({ data: {} });
+    http.put.mockResolvedValue({ data: {} });
+    http.delete.mockResolvedValue({ data: {} });
     useAuth.mockReturnValue({
       user: { id: "u1", email: "hr@acme.com", role: "hr" },
       company: { id: "c1", name: "Acme", status: "verified" },
@@ -372,5 +376,76 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
         expect.objectContaining({ headers: expect.any(Object) })
       );
     });
+  });
+
+  test("ExamRunner coding question supports starter template and Run Code output comparison", async () => {
+    useAuth.mockReturnValue({
+      user: { id: "c1", email: "cand@test.com", role: "candidate" },
+      company: null,
+      setUser: jest.fn(),
+      setCompany: jest.fn(),
+    });
+    http.post.mockImplementation((url) => {
+      if (url.includes("/start")) {
+        return Promise.resolve({
+          data: {
+            session: {
+              id: "sess-code-1",
+              startedAt: new Date().toISOString(),
+              endsAt: new Date(Date.now() + 1800000).toISOString(),
+              status: "active",
+            },
+            serverNow: new Date().toISOString(),
+            exam: {
+              id: "ex1",
+              title: "Coding Test",
+              durationMinutes: 30,
+              sections: [],
+              monitoring: { fullscreenRequired: false, agentRequired: false },
+            },
+            questions: [
+              {
+                id: "qc1",
+                type: "coding",
+                text: "Sum two numbers",
+                marks: 10,
+                order: 0,
+                problem: {
+                  statement: "Add two numbers",
+                  examples: [{ input: "2 3", output: "5" }],
+                  languages: ["javascript", "python"],
+                  timeLimitSeconds: 5,
+                },
+              },
+            ],
+            answers: {},
+          },
+        });
+      }
+      if (url.includes("/run-code")) {
+        return Promise.resolve({
+          data: {
+            ok: true,
+            passed: 1,
+            total: 1,
+            results: [{ index: 1, input: "2 3", expected: "5", actual: "5", passed: true, timedOut: false, stderr: "" }],
+          },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    render(
+      <MemoryRouter>
+        <ExamRunner />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByTestId("run-code-button")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("load-template-button"));
+    fireEvent.click(screen.getByTestId("run-code-button"));
+    expect(await screen.findByTestId("code-run-results")).toBeInTheDocument();
+    expect(screen.getByTestId("code-run-results")).toHaveTextContent("Passed 1 / 1");
+    expect(screen.getByTestId("code-run-results")).toHaveTextContent("PASS");
   });
 });

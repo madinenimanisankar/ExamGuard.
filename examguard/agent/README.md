@@ -17,3 +17,13 @@ npm start
 Or on Windows, double-click `start-agent.bat`.
 
 Then click **Connect Local Agent** inside the ExamGuard exam screen (or open `http://127.0.0.1:47123/` to paste a session pairing token manually when taking an HTTPS exam).
+
+## Standalone Installer / Binary Build (Optional)
+If an organization configures **Require Desktop Companion Agent** (`agentRequired: true`) and wants candidates to run a single binary without installing Node.js:
+
+```bash
+cd agent
+npm run build:exe     # Windows -> agent/dist/examguard-agent.exe
+npm run build:mac     # macOS   -> agent/dist/examguard-agent-mac
+npm run build:linux   # Linux   -> agent/dist/examguard-agent-linux
+```

@@ -18,6 +18,7 @@ const AuditLog = require('../src/models/AuditLog');
 const examController = require('../src/controllers/examController');
 const resultController = require('../src/controllers/resultController');
 const securityEngine = require('../src/services/securityEngine');
+const mediaStorage = require('../src/services/mediaStorage');
 const { signAccessToken } = require('../src/middleware/auth');
 const cache = require('../src/utils/cache');
 
@@ -347,5 +348,95 @@ describe('Phase 2–8 Comprehensive Verification (ExamConfig, Auth Lockout, Admi
     expect(hrRes.status).toBe(200);
     expect(hrRes.body.media).toHaveLength(1);
     expect(hrRes.body.media[0].trigger).toBe('face_missing');
+  });
+
+  test('POST /api/attempts/session/:id/run-code executes and compares example outputs cleanly', async () => {
+    const candId = '507f1f77bcf86cd799439021';
+    const candToken = signAccessToken({ _id: candId, role: 'candidate', tokenVersion: 0 });
+    jest.spyOn(User, 'findById').mockReturnValue({
+      select: () => ({ lean: async () => ({ _id: candId, email: 'cand@t.co', role: 'candidate', status: 'active', tokenVersion: 0 }) }),
+    });
+    jest.spyOn(ExamSession, 'findById').mockResolvedValue({
+      _id: 'sess-run',
+      examId: 'ex1',
+      candidateId: candId,
+      status: 'active',
+      endsAt: new Date(Date.now() + 600000),
+    });
+    jest.spyOn(Question, 'findOne').mockReturnValue({
+      select: () => ({
+        lean: async () => ({
+          _id: 'qcode1',
+          type: 'coding',
+          problem: {
+            languages: ['javascript', 'python'],
+            timeLimitSeconds: 4,
+            examples: [{ input: '4 6', output: '10' }],
+          },
+          testCases: [{ input: '100 200', output: '300', hidden: true }],
+        }),
+      }),
+    });
+
+    const res = await request(app)
+      .post('/api/attempts/session/sess-run/run-code')
+      .set('Authorization', `Bearer ${candToken}`)
+      .send({
+        questionId: 'qcode1',
+        language: 'javascript',
+        code: "const fs = require('fs'); const [a, b] = fs.readFileSync(0, 'utf8').trim().split(/\\s+/).map(Number); console.log(a + b);",
+      });
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.passed).toBe(1);
+    expect(res.body.total).toBe(1);
+    expect(res.body.results[0]).toMatchObject({ input: '4 6', expected: '10', actual: '10', passed: true });
+  });
+
+  test('head_pose_away alert triggers when threshold crossed and mediaStorage generates S3 SigV4 presigned URLs', async () => {
+    const prevS3 = { ...process.env };
+    process.env.MEDIA_STORAGE_PROVIDER = 's3';
+    process.env.S3_BUCKET = 'examguard-captures';
+    process.env.S3_REGION = 'us-east-1';
+    process.env.S3_ACCESS_KEY_ID = 'AKIAEXAMGUARDTEST';
+    process.env.S3_SECRET_ACCESS_KEY = 'secret-examguard-signing-key-test';
+    const presigned = mediaStorage.createPresignedPutUrl({ key: 'exam1/sess1/snap.jpg', contentType: 'image/jpeg' });
+    expect(presigned).toBeTruthy();
+    expect(presigned.uploadUrl).toContain('X-Amz-Algorithm=AWS4-HMAC-SHA256');
+    expect(presigned.uploadUrl).toContain('X-Amz-Signature=');
+    expect(presigned.objectUrl).toContain('examguard-captures/exam1/sess1/snap.jpg');
+    Object.assign(process.env, prevS3);
+    if (!prevS3.MEDIA_STORAGE_PROVIDER) delete process.env.MEDIA_STORAGE_PROVIDER;
+
+    const now = new Date();
+    jest.spyOn(SecurityEvent, 'insertMany').mockResolvedValue([
+      { _id: 'hp1', type: 'head_pose_away', source: 'browser', occurredAt: now, meta: {} },
+    ]);
+    jest.spyOn(SecurityEvent, 'find').mockReturnValue({
+      select: () => ({
+        sort: () => ({
+          limit: () => ({
+            lean: async () => [
+              { _id: 'hp1', type: 'head_pose_away', source: 'browser', occurredAt: now, meta: {} },
+              { _id: 'hp2', type: 'head_pose_away', source: 'browser', occurredAt: now, meta: {} },
+            ],
+          }),
+        }),
+      }),
+    });
+    jest.spyOn(SecurityAlert, 'findOne').mockResolvedValue(null);
+    jest.spyOn(SecurityAlert, 'create').mockImplementation(async (doc) => ({ _id: 'al-hp', ...doc }));
+    jest.spyOn(ExamSession, 'updateOne').mockResolvedValue({});
+
+    const res = await securityEngine.processSecurityEvent({
+      exam: { _id: 'ex1', companyId: 'c1', monitoring: {} },
+      session: { _id: 's1', candidateId: 'u1', riskScore: 0, peakRiskScore: 0, alertsCount: 0 },
+      type: 'head_pose_away',
+      source: 'browser',
+      occurredAt: now,
+    });
+    expect(res.riskScore).toBe(50);
+    expect(res.level).toBe('medium');
+    expect(res.alert).toBeTruthy();
   });
 });

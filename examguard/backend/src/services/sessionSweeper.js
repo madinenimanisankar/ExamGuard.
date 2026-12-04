@@ -34,7 +34,7 @@ async function finalizeSessionSubmissions(session, questions, existingSubs, exam
       Submission.findOneAndUpdate(
         { sessionId: session._id, questionId: q._id },
         {
-          $setOnInsert: { answer, maxScore: q.marks, candidateId: session.candidateId, examId: session.examId },
+          $setOnInsert: { answer, candidateId: session.candidateId, examId: session.examId },
           $set: { status: result.status, score: result.score, maxScore: q.marks, autoFeedback: result.feedback, evaluatedAt },
         },
         { upsert: true }

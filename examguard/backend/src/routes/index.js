@@ -117,6 +117,8 @@ router.get('/attempts/session/:id', requireAuth, requireRole('candidate'), attem
 router.get('/attempts/session/:id/agent-status', requireAuth, requireRole('candidate'), attempts.agentStatus);
 router.post('/attempts/session/:id/agent-token', requireAuth, requireRole('candidate'), attempts.agentToken);
 router.put('/attempts/session/:id/answers', requireAuth, requireRole('candidate'), attempts.saveAnswer);
+router.post('/attempts/session/:id/run-code', requireAuth, requireRole('candidate'), eventLimiter, attempts.runCode);
+router.post('/attempts/session/:id/media/presign', requireAuth, requireRole('candidate'), attempts.presignMedia);
 router.post('/attempts/session/:id/media', requireAuth, requireRole('candidate'), attempts.saveMedia);
 router.post('/attempts/session/:id/next-section', requireAuth, requireRole('candidate'), attempts.nextSection);
 router.post('/attempts/session/:id/submit', requireAuth, requireRole('candidate'), attempts.submit);

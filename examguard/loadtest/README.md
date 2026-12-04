@@ -21,6 +21,9 @@ node loadtest/load_test.js --url http://localhost:5000 --stage 5000 --concurrenc
 
 # Stage 5: 10,000 virtual users (recommended across multi-instance deployment + MongoDB Atlas + Redis)
 node loadtest/load_test.js --url http://localhost:5000 --stage 10000 --concurrency 250 --endpoint /api/ready
+
+# Stateful End-to-End Flow (login -> my registrations -> start -> answer -> security batch)
+node loadtest/load_test.js --url http://localhost:5000 --scenario full --users 100 --concurrency 20 --email candidate@examguard.test --password Candidate@123
 ```
 
 ## Measured Metrics

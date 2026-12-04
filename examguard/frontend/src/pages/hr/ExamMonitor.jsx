@@ -14,7 +14,7 @@ import { RefreshCw, SlidersHorizontal, Save, Loader2, Radio, Clock, Camera } fro
 const WEIGHT_KEYS = [
   "tab_hidden", "window_blur", "fullscreen_exit", "copy_attempt", "paste_attempt",
   "cut_attempt", "right_click", "shortcut_attempt", "page_unload", "multi_tab", "multi_monitor",
-  "face_missing", "multiple_faces", "camera_obscured", "camera_lost", "audio_activity",
+  "face_missing", "multiple_faces", "head_pose_away", "camera_obscured", "camera_lost", "audio_activity",
   "prohibited_app", "remote_desktop", "screen_share",
 ];
 
@@ -343,23 +343,26 @@ export default function ExamMonitor() {
                   <p className="rounded-lg border border-dashed p-4 text-center text-xs text-muted-foreground">No camera snapshots, video clips, or audio clips captured for this session.</p>
                 ) : (
                   <div className="grid gap-3 sm:grid-cols-2" data-testid="session-media-gallery">
-                    {timelineMedia.map((m) => (
-                      <div key={m._id} className="rounded-lg border p-2.5 text-xs">
-                        <div className="mb-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
-                          <span className="font-semibold uppercase text-foreground">{m.kind} · {m.trigger}</span>
-                          <span>{new Date(m.capturedAt).toLocaleTimeString()}</span>
+                    {timelineMedia.map((m) => {
+                      const src = m.src || m.objectUrl || m.dataUrl;
+                      return (
+                        <div key={m._id} className="rounded-lg border p-2.5 text-xs">
+                          <div className="mb-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
+                            <span className="font-semibold uppercase text-foreground">{m.kind} · {m.trigger}</span>
+                            <span>{new Date(m.capturedAt).toLocaleTimeString()}</span>
+                          </div>
+                          {m.kind === "snapshot" && (
+                            <img src={src} alt={`Capture ${m.trigger}`} className="h-36 w-full rounded object-cover" />
+                          )}
+                          {m.kind === "video" && (
+                            <video src={src} controls className="h-36 w-full rounded bg-black" />
+                          )}
+                          {m.kind === "audio" && (
+                            <audio src={src} controls className="mt-2 w-full" />
+                          )}
                         </div>
-                        {m.kind === "snapshot" && (
-                          <img src={m.dataUrl} alt={`Capture ${m.trigger}`} className="h-36 w-full rounded object-cover" />
-                        )}
-                        {m.kind === "video" && (
-                          <video src={m.dataUrl} controls className="h-36 w-full rounded bg-black" />
-                        )}
-                        {m.kind === "audio" && (
-                          <audio src={m.dataUrl} controls className="mt-2 w-full" />
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

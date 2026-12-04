@@ -33,17 +33,48 @@ export default function MediaMonitor({ sessionId, onEvent }) {
   const faceApiRef = useRef(null);
 
   const uploadCapture = useCallback(
-    async ({ kind, mimeType, trigger, dataUrl }) => {
-      if (!sessionId || !dataUrl || dataUrl.length > 740000) return;
+    async ({ kind, mimeType, trigger, dataUrl, blob = null }) => {
+      if (!sessionId || (!dataUrl && !blob)) return;
+      if (dataUrl && dataUrl.length > 740000 && !blob) return;
       try {
-        await http.post(`/attempts/session/${sessionId}/media`, {
-          kind,
-          mimeType,
-          trigger,
-          dataUrl,
-          capturedAt: new Date().toISOString(),
-        });
-        setSavedCount((c) => c + 1);
+        const presign = await http
+          .post(`/attempts/session/${sessionId}/media/presign`, { kind, mimeType })
+          .then((r) => r.data)
+          .catch(() => ({ mode: "mongodb" }));
+
+        if (presign?.mode === "s3" && presign.uploadUrl && presign.objectUrl) {
+          let binaryBlob = blob;
+          if (!binaryBlob && dataUrl) {
+            binaryBlob = await (await fetch(dataUrl)).blob();
+          }
+          if (binaryBlob) {
+            const putResp = await fetch(presign.uploadUrl, { method: "PUT", body: binaryBlob });
+            if (putResp.ok) {
+              await http.post(`/attempts/session/${sessionId}/media`, {
+                kind,
+                mimeType,
+                trigger,
+                storageProvider: "s3",
+                objectUrl: presign.objectUrl,
+                capturedAt: new Date().toISOString(),
+              });
+              setSavedCount((c) => c + 1);
+              return;
+            }
+          }
+        }
+
+        if (dataUrl && dataUrl.length <= 740000) {
+          await http.post(`/attempts/session/${sessionId}/media`, {
+            kind,
+            mimeType,
+            trigger,
+            storageProvider: "mongodb",
+            dataUrl,
+            capturedAt: new Date().toISOString(),
+          });
+          setSavedCount((c) => c + 1);
+        }
       } catch {
         /* ignore transient upload errors so exam runner is never interrupted */
       }
@@ -99,7 +130,7 @@ export default function MediaMonitor({ sessionId, onEvent }) {
             const blob = new Blob(chunks, { type: mimeType });
             if (blob.size > 0 && blob.size < 520000) {
               const dataUrl = await blobToDataUrl(blob);
-              await uploadCapture({ kind, mimeType, trigger, dataUrl });
+              await uploadCapture({ kind, mimeType, trigger, dataUrl, blob });
             }
           } catch { /* ignore */ }
         };
@@ -159,7 +190,10 @@ export default function MediaMonitor({ sessionId, onEvent }) {
     const initFaceModel = async () => {
       try {
         const faceapi = await import("@vladmandic/face-api");
-        await faceapi.nets.tinyFaceDetector.loadFromUri("/models");
+        await Promise.all([
+          faceapi.nets.tinyFaceDetector.loadFromUri("/models"),
+          faceapi.nets.faceLandmark68TinyNet.loadFromUri("/models"),
+        ]);
         if (!cancelled) {
           faceApiRef.current = faceapi;
           setCvMode("faceapi_ready");
@@ -205,6 +239,7 @@ export default function MediaMonitor({ sessionId, onEvent }) {
     let darkStreak = 0;
     let missingFaceStreak = 0;
     let multiFaceStreak = 0;
+    let awayStreak = 0;
 
     const vidTimer = setInterval(async () => {
       const vid = videoRef.current;
@@ -229,13 +264,13 @@ export default function MediaMonitor({ sessionId, onEvent }) {
       if (faceApiRef.current) {
         try {
           const fapi = faceApiRef.current;
-          const detections = await fapi.detectAllFaces(
-            vid,
-            new fapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.35 })
-          );
+          const detections = await fapi
+            .detectAllFaces(vid, new fapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.35 }))
+            .withFaceLandmarks(true);
           if (detections.length === 0) {
             missingFaceStreak += 1;
             multiFaceStreak = 0;
+            awayStreak = 0;
             setFaceState("missing");
             if (missingFaceStreak >= 2) {
               emitWithCooldown("face_missing", { detail: "No face detected in webcam frame" }, () => {
@@ -246,6 +281,7 @@ export default function MediaMonitor({ sessionId, onEvent }) {
           } else if (detections.length > 1) {
             multiFaceStreak += 1;
             missingFaceStreak = 0;
+            awayStreak = 0;
             setFaceState("multiple");
             if (multiFaceStreak >= 2) {
               emitWithCooldown("multiple_faces", { detail: `${detections.length} faces detected in webcam frame` }, () => {
@@ -256,7 +292,27 @@ export default function MediaMonitor({ sessionId, onEvent }) {
           } else {
             missingFaceStreak = 0;
             multiFaceStreak = 0;
-            setFaceState("ok");
+            const lm = detections[0]?.landmarks;
+            const jaw = lm?.getJawOutline?.();
+            const nose = lm?.getNose?.();
+            let turnedAway = false;
+            if (jaw?.length >= 17 && nose?.length >= 4) {
+              const span = Math.max(1, jaw[16].x - jaw[0].x);
+              const ratio = (nose[3].x - jaw[0].x) / span;
+              if (ratio < 0.25 || ratio > 0.75) turnedAway = true;
+            }
+            if (turnedAway) {
+              awayStreak += 1;
+              setFaceState("away");
+              if (awayStreak >= 2) {
+                emitWithCooldown("head_pose_away", { detail: "Head turned away from screen (68-point landmarks)" }, () => {
+                  captureSnapshot("head_pose_away");
+                });
+              }
+            } else {
+              awayStreak = 0;
+              setFaceState("ok");
+            }
           }
           return;
         } catch {
@@ -396,10 +452,12 @@ export default function MediaMonitor({ sessionId, onEvent }) {
             ? "Alert: No face detected"
             : faceState === "multiple"
               ? "Alert: Multiple faces detected"
-              : faceState === "obscured"
-                ? "Alert: Camera covered/dark"
-                : cvMode === "faceapi_ready"
-                  ? "Face detection active"
+              : faceState === "away"
+                ? "Alert: Looking away from screen"
+                : faceState === "obscured"
+                  ? "Alert: Camera covered/dark"
+                  : cvMode === "faceapi_ready"
+                    ? "Face & head-pose tracking active"
                   : cvMode === "native_face_detector"
                     ? "Browser FaceDetector active"
                     : "Heuristic cam & audio active"}

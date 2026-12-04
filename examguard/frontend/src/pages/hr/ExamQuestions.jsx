@@ -9,11 +9,14 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { Loader2, Plus, ArrowUp, ArrowDown, Pencil, Rocket, Lock } from "lucide-react";
+import { Loader2, Plus, ArrowUp, ArrowDown, Pencil, Rocket, Lock, Trash2 } from "lucide-react";
 
 const LANGS = [
   { id: "javascript", label: "JavaScript (Node.js)" },
   { id: "python", label: "Python" },
+  { id: "c", label: "C (GCC)" },
+  { id: "cpp", label: "C++ (G++)" },
+  { id: "java", label: "Java (17)" },
 ];
 
 function QuestionForm({ examId, type, question, defaultNegative = 0, sections = [], onDone }) {
@@ -100,34 +103,51 @@ function QuestionForm({ examId, type, question, defaultNegative = 0, sections = 
           </div>
           <div><Label>Constraints</Label><input data-testid="problem-constraints" className={`${inputCls}`} value={f.problem?.constraints || ""} onChange={(e) => setP("constraints", e.target.value)} /></div>
           <div>
-            <Label>Example(s) *</Label>
+            <Label>Example(s) * (supports multi-line stdin &amp; stdout)</Label>
             {f.problem?.examples?.map((ex, i) => (
-              <div key={i} className="mt-2 grid grid-cols-2 gap-2">
-                <input data-testid={`example-input-${i}`} placeholder="Example stdin" className={inputCls} value={ex.input} onChange={(e) => setP("examples", f.problem.examples.map((x, j) => (j === i ? { ...x, input: e.target.value } : x)))} />
-                <input data-testid={`example-output-${i}`} placeholder="Expected stdout" className={inputCls} value={ex.output} onChange={(e) => setP("examples", f.problem.examples.map((x, j) => (j === i ? { ...x, output: e.target.value } : x)))} />
+              <div key={i} className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <textarea rows={2} data-testid={`example-input-${i}`} placeholder="Example stdin (leave blank if none)" className={`${inputCls} font-mono text-xs`} value={ex.input} onChange={(e) => setP("examples", f.problem.examples.map((x, j) => (j === i ? { ...x, input: e.target.value } : x)))} />
+                <div className="flex gap-1">
+                  <textarea rows={2} data-testid={`example-output-${i}`} placeholder="Expected stdout *" className={`${inputCls} font-mono text-xs`} value={ex.output} onChange={(e) => setP("examples", f.problem.examples.map((x, j) => (j === i ? { ...x, output: e.target.value } : x)))} />
+                  {f.problem.examples.length > 1 && (
+                    <Button type="button" variant="ghost" size="icon" onClick={() => setP("examples", f.problem.examples.filter((_, j) => j !== i))}>×</Button>
+                  )}
+                </div>
               </div>
             ))}
+            <Button type="button" variant="outline" size="sm" className="mt-2" data-testid="add-example-button" onClick={() => setP("examples", [...(f.problem?.examples || []), { input: "", output: "" }])}>+ Add example</Button>
           </div>
-          <div>
-            <Label>Languages *</Label>
-            <div className="mt-2 flex gap-4">
-              {LANGS.map((l) => (
-                <label key={l.id} className="flex items-center gap-2 text-sm">
-                  <Checkbox checked={(f.problem?.languages || []).includes(l.id)} onCheckedChange={(v) => setP("languages", v ? [...new Set([...(f.problem?.languages || []), l.id])] : (f.problem?.languages || []).filter((x) => x !== l.id))} data-testid={`language-checkbox-${l.id}`} />
-                  {l.label}
-                </label>
-              ))}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <Label>Languages *</Label>
+              <div className="mt-2 flex gap-4">
+                {LANGS.map((l) => (
+                  <label key={l.id} className="flex items-center gap-2 text-sm">
+                    <Checkbox checked={(f.problem?.languages || []).includes(l.id)} onCheckedChange={(v) => setP("languages", v ? [...new Set([...(f.problem?.languages || []), l.id])] : (f.problem?.languages || []).filter((x) => x !== l.id))} data-testid={`language-checkbox-${l.id}`} />
+                    {l.label}
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div>
+              <Label>Time limit per test case (sec)</Label>
+              <input type="number" min={1} max={15} className={`${inputCls} mt-1.5`} value={f.problem?.timeLimitSeconds || 5} onChange={(e) => setP("timeLimitSeconds", Number(e.target.value))} />
             </div>
           </div>
           <div>
-            <Label>Hidden test cases * (candidates never see these)</Label>
+            <Label>Hidden test cases * (supports multi-line stdin &amp; stdout)</Label>
             {f.testCases?.map((tc, i) => (
-              <div key={i} className="mt-2 grid grid-cols-2 gap-2">
-                <input data-testid={`testcase-input-${i}`} placeholder="Test stdin" className={inputCls} value={tc.input} onChange={(e) => set("testCases", f.testCases.map((x, j) => (j === i ? { ...x, input: e.target.value } : x)))} />
-                <input data-testid={`testcase-output-${i}`} placeholder="Expected stdout" className={inputCls} value={tc.output} onChange={(e) => set("testCases", f.testCases.map((x, j) => (j === i ? { ...x, output: e.target.value } : x)))} />
+              <div key={i} className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <textarea rows={2} data-testid={`testcase-input-${i}`} placeholder="Test stdin (leave blank if none)" className={`${inputCls} font-mono text-xs`} value={tc.input} onChange={(e) => set("testCases", f.testCases.map((x, j) => (j === i ? { ...x, input: e.target.value } : x)))} />
+                <div className="flex gap-1">
+                  <textarea rows={2} data-testid={`testcase-output-${i}`} placeholder="Expected stdout *" className={`${inputCls} font-mono text-xs`} value={tc.output} onChange={(e) => set("testCases", f.testCases.map((x, j) => (j === i ? { ...x, output: e.target.value } : x)))} />
+                  {f.testCases.length > 1 && (
+                    <Button type="button" variant="ghost" size="icon" onClick={() => set("testCases", f.testCases.filter((_, j) => j !== i))}>×</Button>
+                  )}
+                </div>
               </div>
             ))}
-            <Button variant="outline" size="sm" className="mt-2" data-testid="add-testcase-button" onClick={() => set("testCases", [...(f.testCases || []), { input: "", output: "" }])}>+ Add test case</Button>
+            <Button type="button" variant="outline" size="sm" className="mt-2" data-testid="add-testcase-button" onClick={() => set("testCases", [...(f.testCases || []), { input: "", output: "" }])}>+ Add test case</Button>
           </div>
         </>
       )}
@@ -176,6 +196,28 @@ export default function ExamQuestions() {
     }
   };
 
+  const closeExam = async () => {
+    if (!window.confirm(`Close "${exam.title}"? Candidates will no longer be able to start new attempts.`)) return;
+    try {
+      await http.post(`/exams/${examId}/close`);
+      toast.success("Examination closed");
+      load();
+    } catch (e) {
+      toast.error(apiError(e));
+    }
+  };
+
+  const deleteDraft = async () => {
+    if (!window.confirm(`Delete draft examination "${exam.title}" and all its questions?`)) return;
+    try {
+      await http.delete(`/exams/${examId}`);
+      toast.success("Draft examination deleted");
+      navigate("/hr");
+    } catch (e) {
+      toast.error(apiError(e));
+    }
+  };
+
   const remove = async (id) => {
     try {
       await http.delete(`/exams/${examId}/questions/${id}`);
@@ -217,13 +259,28 @@ export default function ExamQuestions() {
         title={exam.title}
         subtitle={`${exam.jobRole} · ${exam.totalMarks} marks · ${exam.durationMinutes} min · pattern: ${types.join(", ")}`}
         right={
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2">
             <StatusPill status={exam.status} />
+            {exam.status !== "closed" && (
+              <Button variant="outline" size="sm" onClick={() => navigate(`/hr/exams/${examId}/edit`)} data-testid="edit-exam-details-button" className="gap-1.5">
+                <Pencil className="h-3.5 w-3.5" /> Edit details
+              </Button>
+            )}
             {exam.status === "draft" && (
-              <Button onClick={publish} data-testid="publish-exam-button" className="gap-2"><Rocket className="h-4 w-4" /> Publish</Button>
+              <>
+                <Button size="sm" onClick={publish} data-testid="publish-exam-button" className="gap-1.5"><Rocket className="h-4 w-4" /> Publish</Button>
+                <Button variant="outline" size="sm" onClick={deleteDraft} data-testid="delete-draft-button" className="gap-1.5 text-destructive hover:bg-destructive/10">
+                  <Trash2 className="h-3.5 w-3.5" /> Delete
+                </Button>
+              </>
             )}
             {exam.status === "published" && (
-              <Button variant="outline" onClick={() => navigate(`/hr/exams/${examId}/invitations`)} data-testid="go-invite-button">Invite candidates</Button>
+              <>
+                <Button variant="outline" size="sm" onClick={() => navigate(`/hr/exams/${examId}/invitations`)} data-testid="go-invite-button">Invite candidates</Button>
+                <Button variant="outline" size="sm" onClick={closeExam} data-testid="close-exam-button" className="gap-1.5 text-amber-800 hover:bg-amber-50">
+                  <Lock className="h-3.5 w-3.5" /> Close
+                </Button>
+              </>
             )}
           </div>
         }

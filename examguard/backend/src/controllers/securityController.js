@@ -245,9 +245,11 @@ exports.sessionMedia = asyncHandler(async (req, res) => {
   const media = await MediaCapture.find({ sessionId: session._id })
     .sort({ capturedAt: -1 })
     .limit(40)
-    .select('_id kind mimeType trigger dataUrl capturedAt')
+    .select('_id kind mimeType trigger storageProvider dataUrl objectUrl capturedAt')
     .lean();
-  res.json({ media });
+  res.json({
+    media: media.map((m) => ({ ...m, src: m.objectUrl || m.dataUrl })),
+  });
 });
 
 // Real-time Server-Sent Events (SSE) stream for HR monitors and alerts consoles.

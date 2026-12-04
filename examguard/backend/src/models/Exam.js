@@ -21,6 +21,7 @@ const weightsSchema = new Schema(
     camera_lost: { type: Number, default: 40, min: 0, max: 100 },
     face_missing: { type: Number, default: 25, min: 0, max: 100 },
     multiple_faces: { type: Number, default: 45, min: 0, max: 100 },
+    head_pose_away: { type: Number, default: 25, min: 0, max: 100 },
     audio_activity: { type: Number, default: 22, min: 0, max: 100 },
     agent_disconnected: { type: Number, default: 45, min: 0, max: 100 },
     prohibited_app: { type: Number, default: 70, min: 0, max: 100 },

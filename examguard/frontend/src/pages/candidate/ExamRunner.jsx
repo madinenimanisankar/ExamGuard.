@@ -11,7 +11,25 @@ import http, { apiError, BACKEND_URL } from "@/utils/api";
 import MediaMonitor from "@/components/MediaMonitor";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
-import { ChevronLeft, ChevronRight, Loader2, Maximize2, WifiOff, ShieldAlert, Lock, ShieldCheck, Copy, PlugZap, RefreshCw } from "lucide-react";
+import { ChevronLeft, ChevronRight, Loader2, Maximize2, WifiOff, ShieldAlert, Lock, ShieldCheck, Copy, PlugZap, RefreshCw, Play } from "lucide-react";
+
+const CODE_TEMPLATES = {
+  javascript: `const fs = require('fs');\nconst input = fs.readFileSync(0, 'utf8').trim();\n// Compute output and print with console.log\nconsole.log(input);\n`,
+  python: `import sys\ndata = sys.stdin.read().strip()\n# Compute output and print\nprint(data)\n`,
+  c: `#include <stdio.h>\nint main() {\n    // Read from stdin and print output\n    return 0;\n}\n`,
+  cpp: `#include <iostream>\nusing namespace std;\nint main() {\n    ios::sync_with_stdio(false);\n    cin.tie(nullptr);\n    // Read from cin and print to cout\n    return 0;\n}\n`,
+  java: `import java.util.*;\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Read from sc and System.out.println\n    }\n}\n`,
+};
+
+function safeHighlight(code, lang) {
+  try {
+    const key = lang === "python" ? "python" : ["c", "cpp", "java"].includes(lang) ? "clike" : "javascript";
+    const grammar = languages[key] || languages.clike || languages.js;
+    return highlight(code, grammar, key);
+  } catch {
+    return code;
+  }
+}
 
 function getOrCreateClientLockId(examId) {
   const key = `eg_client_${examId}`;
@@ -86,6 +104,8 @@ export default function ExamRunner() {
   const [agentToken, setAgentToken] = useState("");
   const [pairingBusy, setPairingBusy] = useState(false);
   const [agentError, setAgentError] = useState("");
+  const [runningCode, setRunningCode] = useState(false);
+  const [runResult, setRunResult] = useState({}); // keyed by questionId
 
   const offsetRef = useRef(0);
   const dirtyRef = useRef(new Set());
@@ -119,7 +139,7 @@ export default function ExamRunner() {
     if (type !== "heartbeat" && lastSentRef.current[type] && now - lastSentRef.current[type] < 3000) return;
     lastSentRef.current[type] = now;
 
-    const isUrgentMedia = ["face_missing", "multiple_faces", "camera_obscured", "camera_lost", "audio_activity"].includes(type);
+    const isUrgentMedia = ["face_missing", "multiple_faces", "head_pose_away", "camera_obscured", "camera_lost", "audio_activity"].includes(type);
     if (type === "heartbeat" || immediate || isUrgentMedia) {
       http.post("/security/events", { sessionId: session.id, type, meta, occurredAt: new Date(now).toISOString() }, { headers: clientHeaders }).catch(() => {});
       return;
@@ -415,13 +435,12 @@ export default function ExamRunner() {
   };
 
   const setAnswer = useCallback((qid, patch) => {
-    setAnswers((a) => {
-      const defLang = questions.find((x) => x.id === qid)?.problem?.languages?.[0] || "javascript";
-      const next = { ...a, [qid]: { selected: null, code: "", language: defLang, text: "", ...a[qid], ...patch } };
-      answersRef.current = next;
-      return next;
-    });
+    const defLang = questions.find((x) => x.id === qid)?.problem?.languages?.[0] || "javascript";
+    const prev = answersRef.current[qid] || { selected: null, code: "", language: defLang, text: "" };
+    const next = { ...answersRef.current, [qid]: { ...prev, ...patch } };
+    answersRef.current = next;
     dirtyRef.current.add(qid);
+    setAnswers(next);
   }, [questions]);
 
   const selectQuestion = useCallback((idx) => {
@@ -429,6 +448,38 @@ export default function ExamRunner() {
     flushDirty();
     setCurrent(idx);
   }, [flushDirty, hasSectionTimers, questions, currentSection]);
+
+  const runExampleTests = useCallback(async (question) => {
+    if (!session || !question || runningCode) return;
+    const ans = answersRef.current[question.id] || {};
+    const code = ans.code || "";
+    const language = ans.language || question.problem?.languages?.[0] || "javascript";
+    if (!code.trim()) {
+      toast.error("Write some code first before running tests.");
+      return;
+    }
+    setRunningCode(true);
+    try {
+      await flushDirty();
+      const { data } = await http.post(
+        `/attempts/session/${session.id}/run-code`,
+        { questionId: question.id, code, language },
+        { headers: clientHeaders }
+      );
+      setRunResult((prev) => ({ ...prev, [question.id]: data }));
+      if (data.passed === data.total && data.total > 0) {
+        toast.success(`All ${data.total} example test(s) passed!`);
+      } else if (data.error) {
+        toast.error(data.error);
+      } else {
+        toast.warning(`Passed ${data.passed} / ${data.total} example test(s)`);
+      }
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setRunningCode(false);
+    }
+  }, [session, runningCode, flushDirty, clientHeaders]);
 
   const q = questions[current];
   const answeredCount = useMemo(() => questions.filter((x) => {
@@ -618,23 +669,80 @@ export default function ExamRunner() {
                   ))}
                 </div>
               )}
-              <div className="flex items-center gap-2">
-                <label className="text-xs text-muted-foreground">Language:</label>
-                <select data-testid="runner-language-select" value={answers[q.id]?.language || q.problem?.languages?.[0] || "javascript"} onChange={(e) => setAnswer(q.id, { language: e.target.value })} className="rounded-lg border px-2 py-1.5 text-sm">
-                  {(q.problem?.languages || ["javascript"]).map((l) => <option key={l} value={l}>{l}</option>)}
-                </select>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <label className="text-xs text-muted-foreground">Language:</label>
+                  <select
+                    data-testid="runner-language-select"
+                    value={answers[q.id]?.language || q.problem?.languages?.[0] || "javascript"}
+                    onChange={(e) => setAnswer(q.id, { language: e.target.value })}
+                    className="rounded-lg border px-2 py-1.5 text-sm"
+                  >
+                    {(q.problem?.languages || ["javascript"]).map((l) => <option key={l} value={l}>{l}</option>)}
+                  </select>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="load-template-button"
+                    onClick={() => {
+                      const lang = answers[q.id]?.language || q.problem?.languages?.[0] || "javascript";
+                      setAnswer(q.id, { code: CODE_TEMPLATES[lang] || CODE_TEMPLATES.javascript, language: lang });
+                    }}
+                  >
+                    Load starter template
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={runningCode}
+                    data-testid="run-code-button"
+                    onClick={() => runExampleTests(q)}
+                    className="gap-1.5"
+                  >
+                    {runningCode ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                    Run code
+                  </Button>
+                </div>
               </div>
               <div className="code-editor-wrapper" data-testid="runner-code-editor">
                 <Editor
                   value={answers[q.id]?.code || ""}
                   onValueChange={(code) => setAnswer(q.id, { code })}
-                  highlight={(code) => highlight(code, languages[answers[q.id]?.language === "python" ? "python" : "javascript"] || languages.js, answers[q.id]?.language === "python" ? "python" : "javascript")}
+                  highlight={(code) => safeHighlight(code, answers[q.id]?.language || q.problem?.languages?.[0] || "javascript")}
                   padding={12}
                   className="code-editor"
-                  placeholder="// write your solution here"
+                  placeholder="// write your solution here (read stdin with fs.readFileSync(0, 'utf8') in JS or sys.stdin.read() in Python)"
                 />
               </div>
-              <p className="text-xs text-muted-foreground">Hidden test cases run in an isolated sandbox after submission. Time limit per case: {q.problem?.timeLimitSeconds || 5}s.</p>
+              {runResult[q.id] && (
+                <div className="space-y-2 rounded-lg border bg-muted/30 p-3 text-xs" data-testid="code-run-results">
+                  <div className="flex items-center justify-between font-semibold">
+                    <span>Example Test Output Comparison</span>
+                    <span className={runResult[q.id].passed === runResult[q.id].total && runResult[q.id].total > 0 ? "text-emerald-700" : "text-amber-700"}>
+                      Passed {runResult[q.id].passed} / {runResult[q.id].total}
+                    </span>
+                  </div>
+                  {runResult[q.id].error && <p className="text-destructive">{runResult[q.id].error}</p>}
+                  {(runResult[q.id].results || []).map((r) => (
+                    <div key={r.index} className={`rounded border p-2.5 font-mono ${r.passed ? "border-emerald-300 bg-emerald-50/70" : "border-red-300 bg-red-50/70"}`}>
+                      <div className="mb-1 flex items-center justify-between font-sans font-semibold">
+                        <span>Example {r.index}</span>
+                        <span className={r.passed ? "text-emerald-700" : "text-red-700"}>
+                          {r.passed ? "PASS" : r.timedOut ? "TIMEOUT" : "WRONG ANSWER"}
+                        </span>
+                      </div>
+                      <p className="whitespace-pre-wrap text-muted-foreground">Input: {r.input || "(empty)"}</p>
+                      <p className="whitespace-pre-wrap">Expected: {r.expected || "(empty)"}</p>
+                      <p className="whitespace-pre-wrap">Actual:   {r.actual || "(empty)"}</p>
+                      {r.stderr && <p className="mt-1 whitespace-pre-wrap text-destructive">Stderr: {r.stderr}</p>}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <p className="text-xs text-muted-foreground">Hidden test cases run automatically on submission and compare normalized stdout. Time limit per case: {q.problem?.timeLimitSeconds || 5}s.</p>
             </div>
           )}
 

@@ -319,17 +319,20 @@ export default function ExamResults() {
                     Saved camera, video &amp; audio captures ({detailMedia.length})
                   </p>
                   <div className="grid gap-3 sm:grid-cols-2">
-                    {detailMedia.map((m) => (
-                      <div key={m._id} className="rounded border p-2 text-xs">
-                        <div className="mb-1 flex justify-between text-[11px] text-muted-foreground">
-                          <span className="font-semibold uppercase text-foreground">{m.kind} · {m.trigger}</span>
-                          <span>{new Date(m.capturedAt).toLocaleTimeString()}</span>
+                    {detailMedia.map((m) => {
+                      const src = m.src || m.objectUrl || m.dataUrl;
+                      return (
+                        <div key={m._id} className="rounded border p-2 text-xs">
+                          <div className="mb-1 flex justify-between text-[11px] text-muted-foreground">
+                            <span className="font-semibold uppercase text-foreground">{m.kind} · {m.trigger}</span>
+                            <span>{new Date(m.capturedAt).toLocaleTimeString()}</span>
+                          </div>
+                          {m.kind === "snapshot" && <img src={src} alt={`Capture ${m.trigger}`} className="h-32 w-full rounded object-cover" />}
+                          {m.kind === "video" && <video src={src} controls className="h-32 w-full rounded bg-black" />}
+                          {m.kind === "audio" && <audio src={src} controls className="w-full" />}
                         </div>
-                        {m.kind === "snapshot" && <img src={m.dataUrl} alt={`Capture ${m.trigger}`} className="h-32 w-full rounded object-cover" />}
-                        {m.kind === "video" && <video src={m.dataUrl} controls className="h-32 w-full rounded bg-black" />}
-                        {m.kind === "audio" && <audio src={m.dataUrl} controls className="w-full" />}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -363,11 +366,11 @@ export default function ExamResults() {
                   {s.question?.type === "coding" && (
                     <>
                       <pre className="mt-2 overflow-x-auto rounded bg-[#0B1220] p-3 text-xs text-slate-100" data-testid="coding-answer">{s.answer?.code || "(no code)"}</pre>
-                      <p className="mt-1 text-xs text-muted-foreground">{s.autoFeedback}</p>
+                      <p className="mt-1 text-xs text-muted-foreground" data-testid="coding-feedback">{s.feedback || s.autoFeedback}</p>
                     </>
                   )}
                   {(s.question?.type === "mcq" || s.question?.type === "aptitude") && (
-                    <p className="mt-2 text-sm">Selected: {s.answer?.selected != null ? s.question?.options?.[s.answer.selected] : "(not answered)"} · {s.autoFeedback}</p>
+                    <p className="mt-2 text-sm">Selected: {s.answer?.selected != null ? s.question?.options?.[s.answer.selected] : "(not answered)"} · {s.feedback || s.autoFeedback}</p>
                   )}
                 </div>
               ))}
