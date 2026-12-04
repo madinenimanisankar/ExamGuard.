@@ -48,7 +48,10 @@ export default function ExamInstructions() {
           <ul className="mt-3 list-disc space-y-1.5 pl-5 text-muted-foreground">
             <li>The timer starts when you press Start and is controlled by the server — refreshing will not pause it.</li>
             <li>Answers autosave; if you are disconnected, reopen the exam and resume.</li>
-            <li>You can submit only once. Unanswered questions score zero.</li>
+            <li>You can submit only once. Unanswered questions score zero (negative marking applies if configured).</li>
+            <li>Fullscreen mode is enforced during the exam; exiting fullscreen pauses interaction until you re-enter.</li>
+            <li>Optional camera &amp; microphone check runs locally in your browser with your consent — no video or audio is recorded or uploaded.</li>
+            <li><strong>Desktop Companion Agent Required:</strong> Before answering questions, launch the ExamGuard Companion Agent (<code className="rounded bg-muted px-1">agent/start-agent.bat</code> or <code className="rounded bg-muted px-1">npm start</code>) so active OS processes and sockets can be checked for remote-control software (Parsec, TightVNC, AnyDesk, TeamViewer, RDP).</li>
             <li>Do not leave the exam tab. Use one device for the entire exam.</li>
           </ul>
         </div>

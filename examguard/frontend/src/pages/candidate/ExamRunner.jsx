@@ -8,11 +8,28 @@ import "prismjs/components/prism-javascript";
 import "prismjs/components/prism-python";
 import "prismjs/themes/prism-tomorrow.css";
 import http, { apiError, BACKEND_URL } from "@/utils/api";
+import MediaMonitor from "@/components/MediaMonitor";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
-import { ChevronLeft, ChevronRight, Loader2, Maximize2, WifiOff } from "lucide-react";
+import { ChevronLeft, ChevronRight, Loader2, Maximize2, WifiOff, ShieldAlert, Lock, ShieldCheck, Copy, PlugZap, RefreshCw } from "lucide-react";
 
-const QuestionPalette = memo(function QuestionPalette({ questions, answers, current, onSelect, answeredCount }) {
+function getOrCreateClientLockId(examId) {
+  const key = `eg_client_${examId}`;
+  try {
+    let id = sessionStorage.getItem(key);
+    if (!id) {
+      id = (typeof crypto !== "undefined" && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      sessionStorage.setItem(key, id);
+    }
+    return id;
+  } catch {
+    return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+const QuestionPalette = memo(function QuestionPalette({ questions, answers, current, onSelect, answeredCount, activeSection, hasSectionTimers }) {
   return (
     <aside className="rounded-xl border bg-card p-4" data-testid="runner-palette">
       <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Question palette</p>
@@ -20,12 +37,15 @@ const QuestionPalette = memo(function QuestionPalette({ questions, answers, curr
         {questions.map((x, i) => {
           const a = answers[x.id];
           const answered = a && (a.selected != null || (a.code || "").trim() || (a.text || "").trim());
+          const lockedBySection = hasSectionTimers && (x.section || 0) !== activeSection;
           return (
             <button
               key={x.id}
+              disabled={lockedBySection}
               data-testid={`palette-question-${i}`}
               onClick={() => onSelect(i)}
-              className={`h-9 rounded-lg border text-sm font-semibold transition-colors ${i === current ? "border-primary bg-primary text-primary-foreground" : answered ? "border-emerald-300 bg-emerald-50 text-emerald-700" : "hover:bg-accent"}`}
+              title={lockedBySection ? "Locked to another section" : `Question ${i + 1}`}
+              className={`h-9 rounded-lg border text-sm font-semibold transition-colors ${lockedBySection ? "cursor-not-allowed bg-muted/60 text-muted-foreground/40" : i === current ? "border-primary bg-primary text-primary-foreground" : answered ? "border-emerald-300 bg-emerald-50 text-emerald-700" : "hover:bg-accent"}`}
             >
               {i + 1}
             </button>
@@ -33,7 +53,7 @@ const QuestionPalette = memo(function QuestionPalette({ questions, answers, curr
         })}
       </div>
       <p className="mt-4 text-xs text-muted-foreground" data-testid="runner-progress">{answeredCount} of {questions.length} answered</p>
-      <p className="mt-1 text-[11px] text-muted-foreground">Answers autosave every few seconds. The timer is server-controlled.</p>
+      <p className="mt-1 text-[11px] text-muted-foreground">Answers autosave every few seconds. Timers are server-controlled.</p>
     </aside>
   );
 });
@@ -41,6 +61,9 @@ const QuestionPalette = memo(function QuestionPalette({ questions, answers, curr
 export default function ExamRunner() {
   const { examId } = useParams();
   const navigate = useNavigate();
+  const clientLockId = useMemo(() => getOrCreateClientLockId(examId), [examId]);
+  const clientHeaders = useMemo(() => ({ "X-Exam-Client-Id": clientLockId }), [clientLockId]);
+
   const [loaded, setLoaded] = useState(false);
   const [session, setSession] = useState(null);
   const [exam, setExam] = useState(null);
@@ -48,10 +71,20 @@ export default function ExamRunner() {
   const [answers, setAnswers] = useState({});
   const [current, setCurrent] = useState(0);
   const [remaining, setRemaining] = useState(0);
+  const [secRemaining, setSecRemaining] = useState(null);
+  const [currentSection, setCurrentSection] = useState(0);
+  const [sectionEndsAt, setSectionEndsAt] = useState(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [advancingSection, setAdvancingSection] = useState(false);
   const [offline, setOffline] = useState(() => typeof navigator !== "undefined" && !navigator.onLine);
   const [needsFullscreen, setNeedsFullscreen] = useState(false);
+  const [fsError, setFsError] = useState("");
+  const [agentRequired, setAgentRequired] = useState(true);
+  const [agentStatus, setAgentStatus] = useState("not_connected");
+  const [agentToken, setAgentToken] = useState("");
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [agentError, setAgentError] = useState("");
 
   const offsetRef = useRef(0);
   const dirtyRef = useRef(new Set());
@@ -61,8 +94,10 @@ export default function ExamRunner() {
   const eventQueueRef = useRef([]);
   const flushTimerRef = useRef(null);
   const autoSubmittedRef = useRef(false);
+  const autoAdvancedSecRef = useRef(-1);
 
-  // Keep answersRef synchronized without forcing monitoring/autosave effects to tear down per keystroke.
+  const hasSectionTimers = useMemo(() => Boolean(exam?.sections?.some((s) => s.timeLimitMinutes > 0)), [exam]);
+
   useEffect(() => {
     answersRef.current = answers;
   }, [answers]);
@@ -74,8 +109,8 @@ export default function ExamRunner() {
     }
     if (!session || eventQueueRef.current.length === 0) return;
     const batch = eventQueueRef.current.splice(0, 25);
-    http.post("/security/events/batch", { sessionId: session.id, events: batch }).catch(() => {});
-  }, [session]);
+    http.post("/security/events/batch", { sessionId: session.id, events: batch }, { headers: clientHeaders }).catch(() => {});
+  }, [session, clientHeaders]);
 
   const report = useCallback((type, meta, { immediate = false } = {}) => {
     if (!session) return;
@@ -84,7 +119,7 @@ export default function ExamRunner() {
     lastSentRef.current[type] = now;
 
     if (type === "heartbeat" || immediate) {
-      http.post("/security/events", { sessionId: session.id, type, meta, occurredAt: new Date(now).toISOString() }).catch(() => {});
+      http.post("/security/events", { sessionId: session.id, type, meta, occurredAt: new Date(now).toISOString() }, { headers: clientHeaders }).catch(() => {});
       return;
     }
     eventQueueRef.current.push({ type, meta, occurredAt: new Date(now).toISOString() });
@@ -93,7 +128,7 @@ export default function ExamRunner() {
     } else if (!flushTimerRef.current) {
       flushTimerRef.current = setTimeout(flushEventQueue, 1500);
     }
-  }, [session, flushEventQueue]);
+  }, [session, clientHeaders, flushEventQueue]);
 
   const flushDirty = useCallback(() => {
     if (!session) return Promise.resolve();
@@ -102,34 +137,47 @@ export default function ExamRunner() {
     dirtyRef.current.clear();
     const promises = ids.map((qid) => {
       const p = http
-        .put(`/attempts/session/${session.id}/answers`, { questionId: qid, answer: answersRef.current[qid] })
+        .put(`/attempts/session/${session.id}/answers`, { questionId: qid, answer: answersRef.current[qid] }, { headers: clientHeaders })
         .catch(() => dirtyRef.current.add(qid))
         .finally(() => inflightSavesRef.current.delete(p));
       inflightSavesRef.current.add(p);
       return p;
     });
     return Promise.allSettled(promises);
-  }, [session]);
+  }, [session, clientHeaders]);
 
-  // Single-call start/resume: server returns questions AND saved answers together.
+  // Single-call start/resume with clientLockId & server section deadline
   useEffect(() => {
-    http.post(`/attempts/${examId}/start`).then(({ data }) => {
+    http.post(`/attempts/${examId}/start`, { clientLockId }, { headers: clientHeaders }).then(({ data }) => {
       setSession(data.session);
       setExam(data.exam);
       setQuestions(data.questions);
+      const secIdx = data.session.currentSection || 0;
+      setCurrentSection(secIdx);
+      setSectionEndsAt(data.session.sectionEndsAt || null);
+      if (data.exam?.sections?.some((s) => s.timeLimitMinutes > 0)) {
+        const firstInSec = data.questions.findIndex((q) => (q.section || 0) === secIdx);
+        if (firstInSec >= 0) setCurrent(firstInSec);
+      }
       if (data.answers) {
         answersRef.current = data.answers;
         setAnswers(data.answers);
       }
       offsetRef.current = Date.now() - new Date(data.serverNow).getTime();
       setRemaining(new Date(data.session.endsAt).getTime() - (Date.now() - offsetRef.current));
+      if (data.session.sectionEndsAt) {
+        setSecRemaining(new Date(data.session.sectionEndsAt).getTime() - (Date.now() - offsetRef.current));
+      }
       setNeedsFullscreen(Boolean(data.exam?.monitoring?.fullscreenRequired) && !document.fullscreenElement);
+      setAgentRequired(data.exam?.monitoring?.agentRequired !== false);
+      setAgentStatus(data.session?.agentStatus || "not_connected");
+      setAgentToken(data.agentPairingToken || "");
       setLoaded(true);
     }).catch((e) => {
       toast.error(apiError(e));
       navigate("/candidate");
     });
-  }, [examId, navigate]);
+  }, [examId, clientLockId, clientHeaders, navigate]);
 
   const submit = useCallback(async () => {
     if (!session || submitting) return;
@@ -140,20 +188,81 @@ export default function ExamRunner() {
       await Promise.allSettled([...inflightSavesRef.current]);
     }
     try {
-      const { data } = await http.post(`/attempts/session/${session.id}/submit`, {});
+      const { data } = await http.post(`/attempts/session/${session.id}/submit`, {}, { headers: clientHeaders });
       navigate("/candidate/submitted", { state: { summary: data.summary, examTitle: exam?.title } });
     } catch (e) {
       toast.error(apiError(e));
       setSubmitting(false);
     }
-  }, [session, submitting, flushEventQueue, flushDirty, navigate, exam?.title]);
+  }, [session, submitting, flushEventQueue, flushDirty, clientHeaders, navigate, exam?.title]);
 
-  // Stable monitoring, timer, autosave, and multi-tab effect (never tears down on typing).
+  const advanceSection = useCallback(async () => {
+    if (!session || advancingSection) return;
+    setAdvancingSection(true);
+    await flushDirty();
+    try {
+      const { data } = await http.post(`/attempts/session/${session.id}/next-section`, {}, { headers: clientHeaders });
+      offsetRef.current = Date.now() - new Date(data.serverNow).getTime();
+      setCurrentSection(data.currentSection);
+      setSectionEndsAt(data.sectionEndsAt || null);
+      const firstInNext = questions.findIndex((q) => (q.section || 0) === data.currentSection);
+      if (firstInNext >= 0) setCurrent(firstInNext);
+      toast.info(`Moved to section: ${exam?.sections?.[data.currentSection]?.name || data.currentSection + 1}`);
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setAdvancingSection(false);
+    }
+  }, [session, advancingSection, flushDirty, clientHeaders, questions, exam?.sections]);
+
+  const checkAgentStatus = useCallback(async () => {
+    if (!session) return;
+    try {
+      const { data } = await http.get(`/attempts/session/${session.id}/agent-status`, { headers: clientHeaders });
+      setAgentRequired(data.agentRequired !== false);
+      setAgentStatus(data.agentStatus || "not_connected");
+      if (data.agentStatus === "active") setAgentError("");
+    } catch { /* ignore transient poll errors */ }
+  }, [session, clientHeaders]);
+
+  const pairLocalAgent = useCallback(async () => {
+    if (!agentToken || pairingBusy) return;
+    setPairingBusy(true);
+    setAgentError("");
+    const apiBase = BACKEND_URL || window.location.origin;
+    try {
+      const resp = await fetch("http://127.0.0.1:47123/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: agentToken, apiUrl: apiBase }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok || !json.ok) {
+        throw new Error(json.error || "Local agent rejected pairing");
+      }
+      toast.success("Desktop Companion Agent connected");
+      await checkAgentStatus();
+    } catch {
+      setAgentError("Could not reach local agent on http://127.0.0.1:47123. Start ExamGuard Agent (agent/start-agent.bat or npm start) or copy the CLI command below.");
+    } finally {
+      setPairingBusy(false);
+    }
+  }, [agentToken, pairingBusy, checkAgentStatus]);
+
+  useEffect(() => {
+    if (!session || !agentRequired) return undefined;
+    const intervalMs = agentStatus === "active" ? 12000 : 2500;
+    const t = setInterval(checkAgentStatus, intervalMs);
+    return () => clearInterval(t);
+  }, [session, agentRequired, agentStatus, checkAgentStatus]);
+
+  // Stable monitoring, server-time countdowns, autosave, and multi-tab hooks
   useEffect(() => {
     if (!session) return;
 
     const tick = setInterval(() => {
-      const rem = new Date(session.endsAt).getTime() - (Date.now() - offsetRef.current);
+      const serverNow = Date.now() - offsetRef.current;
+      const rem = new Date(session.endsAt).getTime() - serverNow;
       setRemaining(rem);
       if (rem <= 0) {
         clearInterval(tick);
@@ -161,6 +270,23 @@ export default function ExamRunner() {
           autoSubmittedRef.current = true;
           toast.info("Time is up — submitting your saved answers…");
           submit();
+        }
+        return;
+      }
+      if (sectionEndsAt) {
+        const sRem = new Date(sectionEndsAt).getTime() - serverNow;
+        setSecRemaining(sRem);
+        if (sRem <= 0 && autoAdvancedSecRef.current !== currentSection) {
+          autoAdvancedSecRef.current = currentSection;
+          const totalSecs = exam?.sections?.length || 0;
+          if (currentSection + 1 < totalSecs) {
+            toast.info("Section time expired — moving to next section…");
+            advanceSection();
+          } else if (!autoSubmittedRef.current) {
+            autoSubmittedRef.current = true;
+            toast.info("Final section expired — submitting…");
+            submit();
+          }
         }
       }
     }, 1000);
@@ -210,7 +336,6 @@ export default function ExamRunner() {
     };
     const onBeforeUnload = (e) => { flushDirty(); e.preventDefault(); e.returnValue = ""; };
 
-    // Multi-tab detection within the same browser profile
     let bc = null;
     if (typeof BroadcastChannel !== "undefined") {
       bc = new BroadcastChannel(`examguard-session-${session.id}`);
@@ -225,7 +350,6 @@ export default function ExamRunner() {
       };
     }
 
-    // Extended/multiple-screen indicator (no permission needed)
     if (typeof window.screen?.isExtended === "boolean" && window.screen.isExtended) {
       report("multi_monitor", { detail: "screen.isExtended=true" });
     }
@@ -260,14 +384,16 @@ export default function ExamRunner() {
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
-  }, [session, exam, report, flushDirty, flushEventQueue, submit]);
+  }, [session, exam, sectionEndsAt, currentSection, report, flushDirty, flushEventQueue, submit, advanceSection]);
 
   const enterFullscreen = async () => {
+    setFsError("");
     try {
       await document.documentElement.requestFullscreen();
       setNeedsFullscreen(false);
     } catch {
-      toast.error("Your browser blocked fullscreen mode — please allow fullscreen.");
+      setFsError("Your browser blocked automatic fullscreen. Click the button again or press F11, then click Continue.");
+      if (document.fullscreenElement) setNeedsFullscreen(false);
     }
   };
 
@@ -282,9 +408,10 @@ export default function ExamRunner() {
   }, [questions]);
 
   const selectQuestion = useCallback((idx) => {
+    if (hasSectionTimers && (questions[idx]?.section || 0) !== currentSection) return;
     flushDirty();
     setCurrent(idx);
-  }, [flushDirty]);
+  }, [flushDirty, hasSectionTimers, questions, currentSection]);
 
   const q = questions[current];
   const answeredCount = useMemo(() => questions.filter((x) => {
@@ -293,6 +420,20 @@ export default function ExamRunner() {
   }).length, [questions, answers]);
   const mm = String(Math.max(0, Math.floor(remaining / 60000))).padStart(2, "0");
   const ss = String(Math.max(0, Math.floor((remaining % 60000) / 1000))).padStart(2, "0");
+  const smm = secRemaining != null ? String(Math.max(0, Math.floor(secRemaining / 60000))).padStart(2, "0") : null;
+  const sss = secRemaining != null ? String(Math.max(0, Math.floor((secRemaining % 60000) / 1000))).padStart(2, "0") : null;
+
+  const visibleIndices = useMemo(() => {
+    if (!hasSectionTimers) return questions.map((_, i) => i);
+    return questions.reduce((acc, item, i) => {
+      if ((item.section || 0) === currentSection) acc.push(i);
+      return acc;
+    }, []);
+  }, [questions, hasSectionTimers, currentSection]);
+  const posInSection = visibleIndices.indexOf(current);
+  const hasPrevInSection = hasSectionTimers ? posInSection > 0 : current > 0;
+  const hasNextInSection = hasSectionTimers ? posInSection >= 0 && posInSection < visibleIndices.length - 1 : current < questions.length - 1;
+  const hasMoreSections = hasSectionTimers && currentSection + 1 < (exam?.sections?.length || 0);
 
   if (!loaded || !q) {
     return <div className="flex min-h-screen items-center justify-center bg-background"><Loader2 className="h-8 w-8 animate-spin text-primary" data-testid="runner-loading" /></div>;
@@ -302,8 +443,21 @@ export default function ExamRunner() {
     <div className="min-h-screen bg-background" data-testid="exam-runner">
       <header className="sticky top-0 z-30 border-b bg-background/95 backdrop-blur">
         <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
-          <p className="truncate font-display font-bold" data-testid="runner-exam-title">{exam.title}</p>
+          <div className="min-w-0">
+            <p className="truncate font-display font-bold" data-testid="runner-exam-title">{exam.title}</p>
+            {exam.sections?.length > 0 && (
+              <p className="text-[11px] text-muted-foreground" data-testid="runner-section-label">
+                Section {currentSection + 1}/{exam.sections.length}: {exam.sections[currentSection]?.name || "General"}
+                {smm != null && ` · Section left: ${smm}:${sss}`}
+              </p>
+            )}
+          </div>
           <div className="flex items-center gap-3">
+            {agentRequired && agentStatus === "active" && (
+              <span className="hidden sm:inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700" data-testid="agent-active-badge">
+                <ShieldCheck className="h-3.5 w-3.5" /> Agent active
+              </span>
+            )}
             {offline && (
               <span className="inline-flex items-center gap-1 rounded-lg bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-800">
                 <WifiOff className="h-3.5 w-3.5" /> Offline
@@ -315,14 +469,93 @@ export default function ExamRunner() {
         </div>
       </header>
 
-      {needsFullscreen && (
-        <div className="mx-auto mt-4 flex max-w-5xl items-center justify-between rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-          <span>Full-screen mode is required for this examination.</span>
-          <Button size="sm" variant="outline" onClick={enterFullscreen} className="gap-1.5 bg-white">
-            <Maximize2 className="h-4 w-4" /> Enter full screen
-          </Button>
+      {/* Strict Desktop Companion Agent Gate Overlay */}
+      {agentRequired && agentStatus !== "active" && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm" data-testid="agent-gate-overlay">
+          <div className="w-full max-w-lg rounded-2xl border bg-card p-7 shadow-2xl">
+            <div className="flex items-center gap-3">
+              <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                <PlugZap className="h-5 w-5" />
+              </span>
+              <div>
+                <h2 className="font-display text-lg font-bold">
+                  {agentStatus === "stale" ? "Desktop Companion Agent Disconnected" : "Desktop Companion Agent Required"}
+                </h2>
+                <p className="text-xs text-muted-foreground">
+                  Monitors active OS processes &amp; sockets for remote-control apps (Parsec, TightVNC, AnyDesk, TeamViewer, RDP).
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-4 rounded-xl border bg-muted/40 p-3.5 text-xs text-muted-foreground space-y-1.5">
+              <p><strong>Step 1:</strong> Launch <code className="rounded bg-muted px-1 py-0.5">agent/start-agent.bat</code> (Windows) or run <code className="rounded bg-muted px-1 py-0.5">npm start</code> inside <code className="rounded bg-muted px-1 py-0.5">agent/</code>.</p>
+              <p><strong>Step 2:</strong> Click <strong>Auto-Connect Local Agent</strong> below, or pair manually via CLI / <code className="rounded bg-muted px-1 py-0.5">http://127.0.0.1:47123</code>.</p>
+            </div>
+
+            {agentError && (
+              <p className="mt-3 rounded-lg bg-amber-50 p-2.5 text-xs text-amber-800" data-testid="agent-gate-error">{agentError}</p>
+            )}
+
+            <div className="mt-4 flex flex-wrap gap-2">
+              <Button onClick={pairLocalAgent} disabled={pairingBusy || !agentToken} className="flex-1 gap-2" data-testid="agent-auto-connect-button">
+                {pairingBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlugZap className="h-4 w-4" />}
+                Auto-Connect Local Agent
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={checkAgentStatus}
+                className="gap-1.5"
+                data-testid="agent-recheck-button"
+              >
+                <RefreshCw className="h-4 w-4" /> Check status
+              </Button>
+            </div>
+
+            {agentToken && (
+              <div className="mt-4 rounded-lg border bg-muted/30 p-3">
+                <div className="flex items-center justify-between text-xs font-medium">
+                  <span>Manual CLI / Pairing Token</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cmd = `node index.js --api "${BACKEND_URL || window.location.origin}" --token "${agentToken}"`;
+                      navigator.clipboard?.writeText(cmd);
+                      toast.success("Agent command copied");
+                    }}
+                    className="inline-flex items-center gap-1 text-primary hover:underline"
+                    data-testid="agent-copy-cmd-button"
+                  >
+                    <Copy className="h-3.5 w-3.5" /> Copy command
+                  </button>
+                </div>
+                <p className="mt-1 truncate font-mono text-[11px] text-muted-foreground" data-testid="agent-token-preview">{agentToken}</p>
+              </div>
+            )}
+          </div>
         </div>
       )}
+
+      {/* Strict Fullscreen Gate Overlay when fullscreenRequired is enabled */}
+      {needsFullscreen && !(agentRequired && agentStatus !== "active") && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm" data-testid="fullscreen-gate-overlay">
+          <div className="max-w-md rounded-2xl border bg-card p-8 text-center shadow-2xl">
+            <ShieldAlert className="mx-auto h-10 w-10 text-amber-500" />
+            <h2 className="mt-4 font-display text-xl font-bold">Full-screen mode required</h2>
+            <p className="mt-2 text-sm text-muted-foreground">
+              This examination requires full-screen mode. Exiting full screen is recorded as a security signal. Please enter full-screen mode to continue answering questions.
+            </p>
+            {fsError && <p className="mt-3 rounded-lg bg-amber-50 p-2 text-xs text-amber-800">{fsError}</p>}
+            <Button onClick={enterFullscreen} className="mt-5 w-full gap-2" data-testid="enter-fullscreen-button">
+              <Maximize2 className="h-4 w-4" /> Enter full screen to continue
+            </Button>
+          </div>
+        </div>
+      )}
+
+      <div className="mx-auto max-w-5xl px-4 pt-4">
+        <MediaMonitor onEvent={report} />
+      </div>
 
       <div className="mx-auto grid max-w-5xl gap-6 px-4 py-6 lg:grid-cols-[1fr_220px]">
         <div className="rounded-xl border bg-card p-6" data-testid="runner-question-card">
@@ -384,7 +617,7 @@ export default function ExamRunner() {
                   placeholder="// write your solution here"
                 />
               </div>
-              <p className="text-xs text-muted-foreground">Hidden test cases run after submission. Time limit per case: {q.problem?.timeLimitSeconds || 5}s.</p>
+              <p className="text-xs text-muted-foreground">Hidden test cases run in an isolated sandbox after submission. Time limit per case: {q.problem?.timeLimitSeconds || 5}s.</p>
             </div>
           )}
 
@@ -400,16 +633,41 @@ export default function ExamRunner() {
           )}
 
           <div className="mt-6 flex justify-between">
-            <Button variant="outline" disabled={current === 0} onClick={() => selectQuestion(current - 1)} data-testid="runner-prev-button"><ChevronLeft className="h-4 w-4" /> Previous</Button>
-            {current < questions.length - 1 ? (
-              <Button onClick={() => selectQuestion(current + 1)} data-testid="runner-next-button">Next <ChevronRight className="h-4 w-4" /></Button>
+            <Button
+              variant="outline"
+              disabled={!hasPrevInSection}
+              onClick={() => selectQuestion(hasSectionTimers ? visibleIndices[posInSection - 1] : current - 1)}
+              data-testid="runner-prev-button"
+            >
+              <ChevronLeft className="h-4 w-4" /> Previous
+            </Button>
+            {hasNextInSection ? (
+              <Button
+                onClick={() => selectQuestion(hasSectionTimers ? visibleIndices[posInSection + 1] : current + 1)}
+                data-testid="runner-next-button"
+              >
+                Next <ChevronRight className="h-4 w-4" />
+              </Button>
+            ) : hasMoreSections ? (
+              <Button onClick={advanceSection} disabled={advancingSection} data-testid="runner-next-section-button" className="gap-1.5">
+                {advancingSection ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-3.5 w-3.5" />}
+                Next section
+              </Button>
             ) : (
               <Button onClick={() => { flushDirty(); setConfirmOpen(true); }} data-testid="runner-submit-end-button">Submit exam</Button>
             )}
           </div>
         </div>
 
-        <QuestionPalette questions={questions} answers={answers} current={current} onSelect={selectQuestion} answeredCount={answeredCount} />
+        <QuestionPalette
+          questions={questions}
+          answers={answers}
+          current={current}
+          onSelect={selectQuestion}
+          answeredCount={answeredCount}
+          activeSection={currentSection}
+          hasSectionTimers={hasSectionTimers}
+        />
       </div>
 
       <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>

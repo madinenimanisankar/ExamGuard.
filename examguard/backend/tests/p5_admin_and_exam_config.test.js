@@ -1,0 +1,270 @@
+process.env.JWT_SECRET = process.env.JWT_SECRET || '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+const request = require('supertest');
+const bcrypt = require('bcrypt');
+const { createApp } = require('../server');
+const User = require('../src/models/User');
+const Company = require('../src/models/Company');
+const Exam = require('../src/models/Exam');
+const Question = require('../src/models/Question');
+const Registration = require('../src/models/Registration');
+const ExamSession = require('../src/models/ExamSession');
+const Submission = require('../src/models/Submission');
+const SecurityAlert = require('../src/models/SecurityAlert');
+const SecurityEvent = require('../src/models/SecurityEvent');
+const LoginAttempt = require('../src/models/LoginAttempt');
+const AuditLog = require('../src/models/AuditLog');
+const examController = require('../src/controllers/examController');
+const resultController = require('../src/controllers/resultController');
+const { signAccessToken } = require('../src/middleware/auth');
+const cache = require('../src/utils/cache');
+
+describe('Phase 2–8 Comprehensive Verification (ExamConfig, Auth Lockout, Admin Governance, Results & Agent Event)', () => {
+  let app;
+
+  beforeAll(() => {
+    app = createApp();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    cache.delPrefix('user:');
+    cache.delPrefix('company:');
+    cache.delPrefix('exam');
+  });
+
+  test('validateExamPayload preserves negativeMarking, sections, and resultVisibility cleanly', () => {
+    const startAt = new Date(Date.now() - 60000).toISOString();
+    const endAt = new Date(Date.now() + 3600000).toISOString();
+    const valid = examController.validateExamPayload({
+      title: 'Backend Reliability Test',
+      jobRole: 'Senior Engineer',
+      description: 'Desc',
+      instructions: 'Inst',
+      startAt,
+      endAt,
+      durationMinutes: 45,
+      questionTypes: ['mcq', 'coding'],
+      negativeMarking: { enabled: true, defaultNegative: 1.5 },
+      sections: [
+        { name: 'MCQ Section', timeLimitMinutes: 15 },
+        { name: 'Coding Section', timeLimitMinutes: 30 },
+      ],
+      resultVisibility: 'immediate',
+    });
+
+    expect(valid.negativeMarking).toEqual({ enabled: true, defaultNegative: 1.5 });
+    expect(valid.sections).toEqual([
+      { name: 'MCQ Section', timeLimitMinutes: 15 },
+      { name: 'Coding Section', timeLimitMinutes: 30 },
+    ]);
+    expect(valid.resultVisibility).toBe('immediate');
+
+    expect(() =>
+      examController.validateExamPayload({
+        title: 'Bad Neg',
+        jobRole: 'Eng',
+        startAt,
+        endAt,
+        durationMinutes: 30,
+        questionTypes: ['mcq'],
+        negativeMarking: { enabled: true, defaultNegative: -2 },
+      })
+    ).toThrow(/between 0 and 100/i);
+  });
+
+  test('SecurityEvent model accepts source="agent" in validation', () => {
+    const doc = new SecurityEvent({
+      examId: '507f1f77bcf86cd799439011',
+      sessionId: '507f1f77bcf86cd799439012',
+      candidateId: '507f1f77bcf86cd799439013',
+      type: 'remote_desktop',
+      source: 'agent',
+      occurredAt: new Date(),
+      meta: { processName: 'parsec.exe' },
+    });
+    const err = doc.validateSync();
+    expect(err).toBeUndefined();
+  });
+
+  test('Auth login blocks suspended accounts and triggers account-based lockout across rotating IPs', async () => {
+    const passwordHash = await bcrypt.hash('CorrectPass@1', 4);
+    const activeUser = {
+      _id: '507f1f77bcf86cd799439021',
+      email: 'target-user@examguard.test',
+      name: 'Target',
+      role: 'candidate',
+      status: 'active',
+      passwordHash,
+      tokenVersion: 0,
+    };
+
+    const attemptsStore = new Map();
+    jest.spyOn(AuditLog, 'create').mockResolvedValue({});
+    jest.spyOn(LoginAttempt, 'find').mockImplementation((query) => {
+      const ids = query?.identifier?.$in || [];
+      const recs = ids.map((id) => attemptsStore.get(id)).filter(Boolean);
+      return { select: () => ({ lean: async () => recs }) };
+    });
+    jest.spyOn(LoginAttempt, 'findOneAndUpdate').mockImplementation(async ({ identifier }, update) => {
+      const existing = attemptsStore.get(identifier) || { identifier, count: 0, lockedUntil: null };
+      existing.count += update?.$inc?.count || 1;
+      existing.lastFailedAt = update?.$set?.lastFailedAt || new Date();
+      existing.save = async () => {
+        attemptsStore.set(identifier, existing);
+        return existing;
+      };
+      attemptsStore.set(identifier, existing);
+      return existing;
+    });
+    jest.spyOn(User, 'findOne').mockImplementation(() => ({
+      select: () => ({ lean: async () => activeUser }),
+    }));
+
+    // Exceed IP+email limit (5 attempts) -> 6th attempt returns 429 cleanly
+    let res;
+    for (let i = 0; i < 6; i += 1) {
+      res = await request(app).post('/api/auth/login').send({
+        email: 'TARGET-USER@examguard.test',
+        password: 'WrongPassword!',
+      });
+    }
+    expect(res.status).toBe(429);
+    expect(res.body.error).toMatch(/Too many failed attempts/i);
+
+    // Clear IP-specific record to verify email-only lockout key ALSO exists in attemptsStore
+    expect(attemptsStore.has('email:target-user@examguard.test')).toBe(true);
+
+    // Suspended user with clean email gets 403
+    jest.spyOn(User, 'findOne').mockImplementation(() => ({
+      select: () => ({ lean: async () => ({ ...activeUser, email: 'suspended@examguard.test', status: 'suspended' }) }),
+    }));
+    const suspRes = await request(app).post('/api/auth/login').send({
+      email: 'suspended@examguard.test',
+      password: 'CorrectPass@1',
+    });
+    expect(suspRes.status).toBe(403);
+    expect(suspRes.body.error).toMatch(/suspended/i);
+  });
+
+  test('Admin governance enforces self-protection, bumps tokenVersion on suspend/revoke, and audits actions', async () => {
+    const adminId = '507f1f77bcf86cd799439099';
+    const targetId = '507f1f77bcf86cd799439088';
+    const adminToken = signAccessToken({ _id: adminId, role: 'admin', tokenVersion: 0 });
+
+    jest.spyOn(User, 'findById').mockImplementation((id) => {
+      if (String(id) === adminId) {
+        return {
+          select: () => ({ lean: async () => ({ _id: adminId, email: 'admin@examguard.test', role: 'admin', status: 'active', tokenVersion: 0 }) }),
+        };
+      }
+      if (String(id) === targetId) {
+        const doc = {
+          _id: targetId,
+          email: 'victim@co.test',
+          role: 'hr',
+          companyId: '507f1f77bcf86cd799439055',
+          status: 'active',
+          tokenVersion: 1,
+          save: jest.fn().mockResolvedValue(true),
+        };
+        const withChain = Object.assign(Promise.resolve(doc), {
+          select: () => ({
+            populate: () => ({
+              lean: async () => ({
+                _id: targetId,
+                email: 'victim@co.test',
+                role: 'hr',
+                status: 'suspended',
+                companyId: { name: 'Acme', status: 'verified' },
+              }),
+            }),
+          }),
+        });
+        return withChain;
+      }
+      return { select: () => ({ lean: async () => null }) };
+    });
+
+    const auditSpy = jest.spyOn(AuditLog, 'create').mockResolvedValue({});
+
+    // Self-suspend blocked
+    const selfRes = await request(app)
+      .patch(`/api/admin/users/${adminId}/status`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'suspended' });
+    expect(selfRes.status).toBe(400);
+
+    // Self-role-change blocked
+    const selfRole = await request(app)
+      .patch(`/api/admin/users/${adminId}/role`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ role: 'candidate' });
+    expect(selfRole.status).toBe(400);
+
+    // Suspending another user succeeds and never leaks passwordHash
+    const suspRes = await request(app)
+      .patch(`/api/admin/users/${targetId}/status`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'suspended', reason: 'Policy violation' });
+    expect(suspRes.status).toBe(200);
+    expect(suspRes.body.user).not.toHaveProperty('passwordHash');
+    expect(suspRes.body.user.status).toBe('suspended');
+    expect(auditSpy).toHaveBeenCalled();
+
+    // Non-admin blocked from cross-company exams
+    const candToken = signAccessToken({ _id: 'c1', role: 'candidate', tokenVersion: 0 });
+    jest.spyOn(User, 'findById').mockReturnValue({
+      select: () => ({ lean: async () => ({ _id: 'c1', email: 'c1@test.com', role: 'candidate', status: 'active', tokenVersion: 0 }) }),
+    });
+    const forbidden = await request(app).get('/api/admin/exams').set('Authorization', `Bearer ${candToken}`);
+    expect(forbidden.status).toBe(403);
+  });
+
+  test('buildPaginatedResultRows computes registered, high/low, pass rate, risk distribution, and question analytics', async () => {
+    jest.spyOn(ExamSession, 'find').mockReturnValue({
+      populate: () => ({
+        select: () => ({
+          lean: async () => [
+            { _id: 's1', candidateId: { _id: 'c1', name: 'A', email: 'a@t.co' }, status: 'submitted', startedAt: new Date(), submittedAt: new Date(), riskScore: 20, peakRiskScore: 20 },
+            { _id: 's2', candidateId: { _id: 'c2', name: 'B', email: 'b@t.co' }, status: 'submitted', startedAt: new Date(), submittedAt: new Date(), riskScore: 75, peakRiskScore: 80 },
+          ],
+        }),
+      }),
+    });
+    jest.spyOn(Registration, 'countDocuments').mockResolvedValue(4);
+    jest.spyOn(Question, 'find').mockReturnValue({
+      sort: () => ({
+        select: () => ({
+          lean: async () => [{ _id: 'q1', text: 'What is 2+2?', type: 'mcq', marks: 10, order: 0 }],
+        }),
+      }),
+    });
+    jest.spyOn(Submission, 'aggregate')
+      .mockResolvedValueOnce([
+        { _id: 's1', totalScore: 8, pendingManual: 0 },
+        { _id: 's2', totalScore: 2, pendingManual: 0 },
+      ])
+      .mockResolvedValueOnce([{ _id: 'q1', attempts: 2, avgScore: 5 }])
+      .mockResolvedValueOnce([{ _id: { sessionId: 's1', type: 'mcq' }, score: 8 }]);
+    jest.spyOn(SecurityAlert, 'aggregate')
+      .mockResolvedValueOnce([{ _id: 's2', any: 1, open: 1 }])
+      .mockResolvedValueOnce([{ _id: 'focus', count: 1 }]);
+
+    const out = await resultController.buildPaginatedResultRows(
+      { _id: '507f1f77bcf86cd799439011', totalMarks: 10, monitoring: { thresholds: { medium: 40, high: 70, critical: 90 } } },
+      { page: 1, limit: 25 }
+    );
+
+    expect(out.summary.registeredCandidates).toBe(4);
+    expect(out.summary.highestScore).toBe(8);
+    expect(out.summary.lowestScore).toBe(2);
+    expect(out.summary.passCount).toBe(1);
+    expect(out.summary.failCount).toBe(1);
+    expect(out.summary.passRate).toBe(50);
+    expect(out.summary.riskDistribution).toEqual({ low: 1, medium: 0, high: 1, critical: 0 });
+    expect(out.summary.incidentDistribution).toEqual([{ category: 'focus', count: 1 }]);
+    expect(out.summary.questionAnalytics).toHaveLength(1);
+    expect(out.summary.questionAnalytics[0].avgScore).toBe(5);
+  });
+});

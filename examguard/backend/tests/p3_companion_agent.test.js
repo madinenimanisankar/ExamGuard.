@@ -1,0 +1,127 @@
+process.env.JWT_SECRET = process.env.JWT_SECRET || '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+const request = require('supertest');
+const { createApp } = require('../server');
+const User = require('../src/models/User');
+const Exam = require('../src/models/Exam');
+const ExamSession = require('../src/models/ExamSession');
+const eventQueue = require('../src/services/eventQueue');
+const cache = require('../src/utils/cache');
+const { signAccessToken, signAgentToken } = require('../src/middleware/auth');
+
+describe('Desktop Companion Agent Authentication & Remote Desktop Telemetry', () => {
+  let app;
+
+  beforeAll(() => {
+    app = createApp();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    cache.delPrefix('agent:');
+    cache.delPrefix('user:');
+    cache.delPrefix('exam:');
+  });
+
+  test('rejects unauthenticated or candidate-access tokens on /api/agent/heartbeat', async () => {
+    const resNoAuth = await request(app).post('/api/agent/heartbeat').send({});
+    expect(resNoAuth.status).toBe(401);
+
+    const accessToken = signAccessToken({ _id: 'cand1', role: 'candidate', tokenVersion: 0 });
+    const resWrongType = await request(app)
+      .post('/api/agent/heartbeat')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({});
+    expect(resWrongType.status).toBe(401);
+  });
+
+  test('accepts valid agent JWT heartbeat and ingests deduplicated Parsec/TightVNC telemetry', async () => {
+    const userDoc = { _id: 'cand-agent-1', email: 'cand@agent.test', role: 'candidate', tokenVersion: 0 };
+    const sessionDoc = {
+      _id: 'sess-agent-1',
+      examId: 'exam-agent-1',
+      candidateId: 'cand-agent-1',
+      status: 'active',
+      endsAt: new Date(Date.now() + 1800000),
+      agentStatus: 'not_connected',
+      agentLastSeenAt: null,
+    };
+    const examDoc = {
+      _id: 'exam-agent-1',
+      companyId: 'comp-1',
+      monitoring: { agentRequired: true, prohibitedList: ['parsec', 'tightvnc'] },
+    };
+
+    const agentToken = signAgentToken(userDoc, sessionDoc);
+    jest.spyOn(User, 'findById').mockReturnValue({ select: () => ({ lean: async () => userDoc }) });
+    jest.spyOn(ExamSession, 'findById').mockResolvedValue(sessionDoc);
+    jest.spyOn(ExamSession, 'updateOne').mockResolvedValue({});
+    jest.spyOn(Exam, 'findById').mockReturnValue({
+      select: () => ({ lean: async () => examDoc }),
+      lean: async () => examDoc,
+    });
+
+    const hbRes = await request(app)
+      .post('/api/agent/heartbeat')
+      .set('Authorization', `Bearer ${agentToken}`)
+      .send({ platform: 'win32', arch: 'x64', agentVersion: '1.0.0', hostnameHash: 'abcd1234' });
+    expect(hbRes.status).toBe(200);
+    expect(hbRes.body.agentStatus).toBe('active');
+    expect(hbRes.body.prohibitedList).toContain('parsec');
+
+    const enqueueSpy = jest.spyOn(eventQueue, 'enqueue').mockResolvedValue({ queued: 1 });
+    const tel1 = await request(app)
+      .post('/api/agent/telemetry')
+      .set('Authorization', `Bearer ${agentToken}`)
+      .send({
+        findings: [
+          { type: 'remote_desktop', processName: 'parsecd.exe', check: 'os_process', detail: 'Parsec Daemon active' },
+          { type: 'remote_desktop', processName: 'tvnserver.exe', check: 'os_process', detail: 'TightVNC Server active' },
+        ],
+      });
+    expect(tel1.status).toBe(202);
+    expect(tel1.body.accepted).toBe(2);
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    expect(enqueueSpy.mock.calls[0][0].items[0].source).toBe('agent');
+
+    // Immediate duplicate finding within 60s cooldown is deduplicated
+    const tel2 = await request(app)
+      .post('/api/agent/telemetry')
+      .set('Authorization', `Bearer ${agentToken}`)
+      .send({
+        findings: [{ type: 'remote_desktop', processName: 'parsecd.exe', check: 'os_process' }],
+      });
+    expect(tel2.status).toBe(202);
+    expect(tel2.body.accepted).toBe(0);
+    expect(tel2.body.deduped).toBe(1);
+  });
+
+  test('marks stale agent when heartbeat exceeds timeout threshold', async () => {
+    const userDoc = { _id: 'cand-stale', email: 'stale@test.com', role: 'candidate', tokenVersion: 0 };
+    const candidateJwt = signAccessToken(userDoc);
+    const staleDate = new Date(Date.now() - 60000);
+    const sessionDoc = {
+      _id: 'sess-stale',
+      examId: 'exam-stale',
+      candidateId: 'cand-stale',
+      status: 'active',
+      agentStatus: 'active',
+      agentLastSeenAt: staleDate,
+    };
+
+    jest.spyOn(User, 'findById').mockReturnValue({ select: () => ({ lean: async () => userDoc }) });
+    jest.spyOn(ExamSession, 'findById').mockResolvedValue(sessionDoc);
+    jest.spyOn(Exam, 'findById').mockReturnValue({
+      select: () => ({ lean: async () => ({ _id: 'exam-stale', companyId: 'c1', monitoring: { agentRequired: true } }) }),
+      lean: async () => ({ _id: 'exam-stale', companyId: 'c1', monitoring: { agentRequired: true } }),
+    });
+    jest.spyOn(ExamSession, 'findOneAndUpdate').mockResolvedValue(null);
+
+    const statusRes = await request(app)
+      .get('/api/attempts/session/sess-stale/agent-status')
+      .set('Authorization', `Bearer ${candidateJwt}`);
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.body.agentRequired).toBe(true);
+    expect(statusRes.body.agentStatus).toBe('stale');
+  });
+});

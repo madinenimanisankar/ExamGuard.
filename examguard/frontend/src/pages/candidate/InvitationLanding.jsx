@@ -75,7 +75,6 @@ export default function InvitationLanding() {
 
   const { exam, companyName, invitation } = data;
   const invitable = ["pending", "sent"].includes(invitation.status);
-  const isInvitee = user?.email && invitation.maskedEmail && user.email[0] === invitation.maskedEmail[0];
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-background px-4 py-10" data-testid="invitation-landing-page">

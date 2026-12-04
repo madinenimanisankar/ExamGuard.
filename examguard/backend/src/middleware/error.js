@@ -1,5 +1,12 @@
 const { HttpError } = require('../utils/helpers');
 
+const RECENT_ERRORS = [];
+const MAX_RECENT_ERRORS = 15;
+
+function getRecentErrors() {
+  return [...RECENT_ERRORS];
+}
+
 function notFound(req, res, next) {
   next(new HttpError(404, 'Route not found'));
 }
@@ -26,8 +33,12 @@ function errorHandler(err, req, res, next) {
     message = 'Request body too large';
   }
 
-  if (status >= 500) console.error('[error]', err);
+  if (status >= 500) {
+    console.error('[error]', err);
+    RECENT_ERRORS.unshift({ status, message, path: req.originalUrl || req.url, at: new Date().toISOString() });
+    if (RECENT_ERRORS.length > MAX_RECENT_ERRORS) RECENT_ERRORS.pop();
+  }
   res.status(status).json({ error: message, code: err.code && typeof err.code === 'string' ? err.code : undefined });
 }
 
-module.exports = { notFound, errorHandler };
+module.exports = { notFound, errorHandler, getRecentErrors };

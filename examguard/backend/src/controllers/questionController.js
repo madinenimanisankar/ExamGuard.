@@ -1,6 +1,7 @@
 const Question = require('../models/Question');
 const Exam = require('../models/Exam');
 const evaluator = require('../services/evaluator');
+const cache = require('../utils/cache');
 const { HttpError, asyncHandler, logAudit } = require('../utils/helpers');
 const { requireHr, scopedExam } = require('../middleware/auth');
 const { assertEditable } = require('./examController');
@@ -49,6 +50,7 @@ function validateQuestionPayload(type, body) {
 async function recompute(examId) {
   const agg = await Question.aggregate([{ $match: { examId } }, { $group: { _id: null, total: { $sum: '$marks' } } }]);
   await Exam.updateOne({ _id: examId }, { $set: { totalMarks: agg[0]?.total || 0 } });
+  cache.del(`questions:pub:${examId}`);
 }
 
 exports.create = asyncHandler(async (req, res) => {

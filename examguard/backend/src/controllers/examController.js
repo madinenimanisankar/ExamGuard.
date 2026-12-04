@@ -10,8 +10,10 @@ const cache = require('../utils/cache');
 const { HttpError, asyncHandler, logAudit, logAuditAsync } = require('../utils/helpers');
 const { requireHr, scopedExam } = require('../middleware/auth');
 
+const VISIBILITY_MODES = ['manual', 'immediate', 'after_end'];
+
 function validateExamPayload(body) {
-  const { title, jobRole, description, instructions, startAt, endAt, durationMinutes, questionTypes } = body || {};
+  const { title, jobRole, description, instructions, startAt, endAt, durationMinutes, questionTypes, negativeMarking, sections, resultVisibility } = body || {};
   if (!title || !String(title).trim()) throw new HttpError(400, 'Examination title is required');
   if (!jobRole || !String(jobRole).trim()) throw new HttpError(400, 'Job role / assessment purpose is required');
   const start = new Date(startAt);
@@ -25,7 +27,47 @@ function validateExamPayload(body) {
   }
   const types = [...new Set(questionTypes)];
   if (types.some((t) => !QUESTION_TYPES.includes(t))) throw new HttpError(400, 'Unknown question type selected');
-  return { title: String(title).trim(), jobRole: String(jobRole).trim(), description: String(description || ''), instructions: String(instructions || ''), startAt: start, endAt: end, durationMinutes: duration, questionTypes: types };
+
+  const negEnabled = Boolean(negativeMarking?.enabled);
+  const negVal = negEnabled ? Number(negativeMarking?.defaultNegative ?? 0) : 0;
+  if (!Number.isFinite(negVal) || negVal < 0 || negVal > 100) {
+    throw new HttpError(400, 'Negative marking penalty must be between 0 and 100');
+  }
+
+  let cleanSections = [];
+  if (sections != null) {
+    if (!Array.isArray(sections) || sections.length > 20) {
+      throw new HttpError(400, 'Sections must be an array of at most 20 items');
+    }
+    cleanSections = sections
+      .filter((s) => s && String(s.name || '').trim())
+      .map((s) => {
+        const tl = s.timeLimitMinutes == null || s.timeLimitMinutes === '' ? 0 : Number(s.timeLimitMinutes);
+        if (!Number.isFinite(tl) || tl < 0 || tl > 600) {
+          throw new HttpError(400, 'Section time limit must be between 0 and 600 minutes');
+        }
+        return { name: String(s.name).trim().slice(0, 80), timeLimitMinutes: Math.round(tl) };
+      });
+  }
+
+  const vis = resultVisibility == null ? 'manual' : String(resultVisibility);
+  if (!VISIBILITY_MODES.includes(vis)) {
+    throw new HttpError(400, 'Result visibility must be manual, immediate, or after_end');
+  }
+
+  return {
+    title: String(title).trim(),
+    jobRole: String(jobRole).trim(),
+    description: String(description || ''),
+    instructions: String(instructions || ''),
+    startAt: start,
+    endAt: end,
+    durationMinutes: duration,
+    questionTypes: types,
+    negativeMarking: { enabled: negEnabled, defaultNegative: Math.round(negVal * 100) / 100 },
+    sections: cleanSections,
+    resultVisibility: vis,
+  };
 }
 
 async function assertEditable(exam) {
@@ -46,11 +88,16 @@ async function recomputeTotalMarks(examId) {
 exports.create = asyncHandler(async (req, res) => {
   const data = validateExamPayload(req.body);
   const exam = await Exam.create({ ...data, companyId: req.companyId, createdBy: req.user._id });
+  cache.del(`exams:company:${req.companyId}`);
   await logAudit(req, 'exam.create', { targetType: 'exam', targetId: exam._id });
   res.status(201).json({ exam });
 });
 
 exports.list = asyncHandler(async (req, res) => {
+  const listKey = `exams:company:${req.companyId}`;
+  const cached = cache.get(listKey);
+  if (cached) return res.json(cached);
+
   const [exams, company] = await Promise.all([
     Exam.find({ companyId: req.companyId }).sort({ createdAt: -1 }).lean(),
     Company.findById(req.companyId).select('status').lean(),
@@ -80,7 +127,9 @@ exports.list = asyncHandler(async (req, res) => {
       openAlerts: alertMap.get(id) || 0,
     };
   });
-  res.json({ exams: withCounts, companyStatus: company?.status });
+  const payload = { exams: withCounts, companyStatus: company?.status };
+  cache.set(listKey, payload, 5000);
+  res.json(payload);
 });
 
 exports.getOne = asyncHandler(async (req, res) => res.json({ exam: req.exam }));
@@ -91,6 +140,8 @@ exports.update = asyncHandler(async (req, res) => {
   Object.assign(req.exam, data);
   await req.exam.save();
   cache.del(`exam:${req.exam._id}`);
+  cache.del(`exam:pub:${req.exam._id}`);
+  cache.del(`exams:company:${req.companyId}`);
   await logAudit(req, 'exam.update', { targetType: 'exam', targetId: req.exam._id });
   res.json({ exam: req.exam });
 });
@@ -111,6 +162,8 @@ exports.publish = asyncHandler(async (req, res) => {
   req.exam.status = 'published';
   await req.exam.save();
   cache.del(`exam:${req.exam._id}`);
+  cache.del(`exam:pub:${req.exam._id}`);
+  cache.del(`exams:company:${req.companyId}`);
   await logAudit(req, 'exam.publish', { targetType: 'exam', targetId: req.exam._id });
   res.json({ exam: req.exam });
 });
@@ -119,6 +172,8 @@ exports.close = asyncHandler(async (req, res) => {
   req.exam.status = 'closed';
   await req.exam.save();
   cache.del(`exam:${req.exam._id}`);
+  cache.del(`exam:pub:${req.exam._id}`);
+  cache.del(`exams:company:${req.companyId}`);
   await logAudit(req, 'exam.close', { targetType: 'exam', targetId: req.exam._id });
   res.json({ exam: req.exam });
 });
@@ -127,6 +182,7 @@ exports.remove = asyncHandler(async (req, res) => {
   if (req.exam.status !== 'draft') throw new HttpError(409, 'Only draft examinations can be deleted');
   await Question.deleteMany({ examId: req.exam._id });
   await Exam.deleteOne({ _id: req.exam._id });
+  cache.del(`exams:company:${req.companyId}`);
   await logAudit(req, 'exam.delete', { targetType: 'exam', targetId: req.exam._id });
   res.json({ message: 'Examination deleted' });
 });
@@ -152,6 +208,7 @@ exports.updateMonitoring = asyncHandler(async (req, res) => {
   req.exam.monitoring = {
     ...req.exam.monitoring.toObject(),
     fullscreenRequired: Boolean(monitoring.fullscreenRequired),
+    agentRequired: monitoring.agentRequired == null ? req.exam.monitoring.agentRequired : Boolean(monitoring.agentRequired),
     simulatorEnabled: monitoring.simulatorEnabled == null ? req.exam.monitoring.simulatorEnabled : Boolean(monitoring.simulatorEnabled),
     weights: { ...req.exam.monitoring.weights.toObject(), ...(monitoring.weights || {}) },
     thresholds: { medium, high, critical },
@@ -177,3 +234,4 @@ exports.stats = asyncHandler(async (req, res) => {
 
 exports.recompute = recomputeTotalMarks;
 exports.assertEditable = assertEditable;
+exports.validateExamPayload = validateExamPayload;

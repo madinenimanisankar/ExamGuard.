@@ -97,7 +97,7 @@ export default function CandidateDashboard() {
               <p className="font-display text-4xl font-bold" data-testid="result-total">{result.totalScore} <span className="text-base font-normal text-muted-foreground">/ {result.maxScore}</span></p>
               {result.rank != null && <p className="text-sm text-muted-foreground">Rank: <span className="font-semibold text-foreground">{result.rank}</span> among submitted attempts</p>}
               <p className="text-sm text-muted-foreground">Completed in {result.timeTakenMin} min at {fmt(result.completionTime)}</p>
-              <div className="grid grid-cols-4 gap-2 text-center text-xs">
+              <div className="grid grid-cols-2 gap-2 text-center text-xs sm:grid-cols-4">
                 {Object.entries(result.perType).map(([t, v]) => (
                   <div key={t} className="rounded-lg bg-muted p-2"><span className="block font-display text-base font-bold">{v}</span>{t}</div>
                 ))}

@@ -2,7 +2,7 @@
 // Idempotent demo seed: platform admin, two companies (one verified, one
 // pending, to prove tenant isolation), a published demo exam with questions,
 // and a registered demo candidate. Run: npm run seed
-const bcrypt = require('bcryptjs');
+const bcrypt = require('bcrypt');
 const mongoose = require('mongoose');
 const connectDB = require('../config/db');
 const env = require('../config/env');

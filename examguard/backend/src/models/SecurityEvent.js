@@ -7,7 +7,7 @@ const securityEventSchema = new Schema(
     sessionId: { type: Schema.Types.ObjectId, ref: 'ExamSession', required: true, index: true },
     candidateId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     type: { type: String, required: true },
-    source: { type: String, enum: ['browser', 'simulation'], required: true },
+    source: { type: String, enum: ['browser', 'simulation', 'agent'], required: true },
     occurredAt: { type: Date, required: true },
     meta: { type: Schema.Types.Mixed, default: {} },
     processedAt: { type: Date, default: null },

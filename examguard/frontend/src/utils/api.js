@@ -1,6 +1,7 @@
 import axios from "axios";
 
 export const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || "";
+export const SSE_URL = process.env.REACT_APP_SSE_URL || BACKEND_URL;
 
 const http = axios.create({
   baseURL: `${BACKEND_URL}/api`,

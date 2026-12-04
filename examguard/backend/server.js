@@ -3,10 +3,14 @@ const helmet = require('helmet');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
 const rateLimit = require('express-rate-limit');
+const mongoose = require('mongoose');
 const zlib = require('zlib');
 const env = require('./src/config/env');
 const connectDB = require('./src/config/db');
 const routes = require('./src/routes');
+const eventQueue = require('./src/services/eventQueue');
+const sessionSweeper = require('./src/services/sessionSweeper');
+const redis = require('./src/services/redisClient');
 const { notFound, errorHandler } = require('./src/middleware/error');
 
 // Lightweight gzip response compression (skips SSE streams and tiny payloads).
@@ -65,8 +69,7 @@ function buildCorsOrigin() {
   };
 }
 
-async function main() {
-  await connectDB();
+function createApp() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
@@ -78,16 +81,62 @@ async function main() {
     if (req.body && typeof req.body === 'object') sanitizeBody(req.body);
     next();
   });
-  app.use(rateLimit({ windowMs: 15 * 60 * 1000, limit: 1000, standardHeaders: true, legacyHeaders: false }));
+  app.use(
+    rateLimit({
+      windowMs: 15 * 60 * 1000,
+      limit: parseInt(process.env.GLOBAL_RATE_LIMIT || '20000', 10),
+      skip: (req) => req.path === '/api/health' || req.path === '/api/ready',
+      standardHeaders: true,
+      legacyHeaders: false,
+    })
+  );
   app.use('/api', routes);
   app.use(notFound);
   app.use(errorHandler);
-  app.listen(env.port, '0.0.0.0', () => {
-    console.log(`[api] ExamGuard API (Express) listening on :${env.port}`);
+  return app;
+}
+
+async function main() {
+  await connectDB();
+  eventQueue.startStreamConsumer();
+  sessionSweeper.startSweeper();
+  const app = createApp();
+
+  const backlog = parseInt(process.env.TCP_BACKLOG || '4096', 10);
+  const server = app.listen(env.port, '0.0.0.0', backlog, () => {
+    console.log(`[api] ExamGuard API (pid ${process.pid}) listening on :${env.port} (backlog ${backlog})`);
+  });
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+
+  let closing = false;
+  async function shutdown(signal) {
+    if (closing) return;
+    closing = true;
+    console.log(`[api] ${signal} received on pid ${process.pid} — draining...`);
+    routes.setShuttingDown(true);
+    server.close(async () => {
+      try {
+        sessionSweeper.stopSweeper();
+        await eventQueue.drain();
+        redis.close();
+        await mongoose.disconnect();
+      } catch (e) {
+        console.error('[api] shutdown error:', e.message);
+      }
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 15000).unref();
+  }
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+if (require.main === module) {
+  main().catch((e) => {
+    console.error('[api] failed to start:', e);
+    process.exit(1);
   });
 }
 
-main().catch((e) => {
-  console.error('[api] failed to start:', e);
-  process.exit(1);
-});
+module.exports = { createApp, main };

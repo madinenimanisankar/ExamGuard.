@@ -1,0 +1,321 @@
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import Login from "@/pages/auth/Login";
+import RegisterCompany from "@/pages/auth/RegisterCompany";
+import AlertsConsole from "@/pages/hr/AlertsConsole";
+import AdminDashboard from "@/pages/admin/AdminDashboard";
+import ExamMonitor from "@/pages/hr/ExamMonitor";
+import ExamResults from "@/pages/hr/ExamResults";
+import ExamRunner from "@/pages/candidate/ExamRunner";
+import MediaMonitor from "@/components/MediaMonitor";
+import http, { cachedGet } from "@/utils/api";
+import { useAuth } from "@/context/AuthContext";
+
+jest.mock("@/utils/api", () => {
+  const actual = jest.requireActual("@/utils/api");
+  return {
+    __esModule: true,
+    ...actual,
+    default: {
+      get: jest.fn(),
+      post: jest.fn(),
+      put: jest.fn(),
+      delete: jest.fn(),
+    },
+    cachedGet: jest.fn(),
+    getCachedSync: jest.fn(() => null),
+    invalidateCache: jest.fn(),
+  };
+});
+
+jest.mock("@/context/AuthContext", () => ({
+  useAuth: jest.fn(),
+}));
+
+jest.mock("react-router-dom", () => {
+  const actual = jest.requireActual("react-router-dom");
+  return {
+    ...actual,
+    useNavigate: () => jest.fn(),
+    useParams: () => ({ examId: "ex1" }),
+  };
+});
+
+describe("ExamGuard Frontend Component & Auth Tests", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    useAuth.mockReturnValue({
+      user: { id: "u1", email: "hr@acme.com", role: "hr" },
+      company: { id: "c1", name: "Acme", status: "verified" },
+      setUser: jest.fn(),
+      setCompany: jest.fn(),
+    });
+  });
+
+  test("Login shows immediate loading state and prevents duplicate submission", async () => {
+    let resolveLogin;
+    http.post.mockImplementation(() => new Promise((r) => { resolveLogin = r; }));
+
+    render(
+      <MemoryRouter>
+        <Login />
+      </MemoryRouter>
+    );
+
+    fireEvent.change(screen.getByTestId("login-email"), { target: { value: "hr@acme.com" } });
+    fireEvent.change(screen.getByTestId("login-password"), { target: { value: "Hr@12345" } });
+    fireEvent.click(screen.getByTestId("login-submit"));
+    fireEvent.click(screen.getByTestId("login-submit"));
+
+    expect(screen.getByTestId("login-submit")).toBeDisabled();
+    expect(screen.getByTestId("login-submit")).toHaveTextContent(/Signing in/i);
+    expect(http.post).toHaveBeenCalledTimes(1);
+
+    resolveLogin({ data: { user: { role: "hr", name: "HR" }, company: { name: "Acme" } } });
+    await waitFor(() => expect(screen.getByTestId("login-submit")).not.toBeDisabled());
+  });
+
+  test("RegisterCompany updates both setUser and setCompany on success", async () => {
+    const setUser = jest.fn();
+    const setCompany = jest.fn();
+    useAuth.mockReturnValue({ user: null, company: null, setUser, setCompany });
+    http.post.mockResolvedValue({
+      data: {
+        user: { id: "u2", email: "new@co.com", role: "hr" },
+        company: { id: "c2", name: "NewCo", status: "pending" },
+      },
+    });
+
+    render(
+      <MemoryRouter>
+        <RegisterCompany />
+      </MemoryRouter>
+    );
+
+    fireEvent.change(screen.getByTestId("companyName"), { target: { value: "NewCo" } });
+    fireEvent.change(screen.getByTestId("hrName"), { target: { value: "Sam" } });
+    fireEvent.change(screen.getByTestId("email"), { target: { value: "new@co.com" } });
+    fireEvent.change(screen.getByTestId("password"), { target: { value: "Pass@1234" } });
+    fireEvent.click(screen.getByTestId("register-submit"));
+
+    await waitFor(() => {
+      expect(setUser).toHaveBeenCalledWith(expect.objectContaining({ email: "new@co.com" }));
+      expect(setCompany).toHaveBeenCalledWith(expect.objectContaining({ name: "NewCo" }));
+    });
+  });
+
+  test("AlertsConsole renders alert evidence using eventType without crashing", async () => {
+    cachedGet.mockImplementation((url) => {
+      if (url === "/exams") return Promise.resolve({ data: { exams: [{ _id: "ex1", title: "Demo Exam" }] } });
+      return Promise.resolve({
+        data: {
+          alerts: [
+            {
+              _id: "al1",
+              riskLevel: "high",
+              riskScore: 70,
+              status: "new",
+              category: "prohibited_app",
+              createdAt: new Date().toISOString(),
+              candidateId: { email: "cand@test.com" },
+              examId: { title: "Demo Exam" },
+              reasons: ["Prohibited app indicator (+70)"],
+              evidence: [
+                { eventType: "prohibited_app", source: "simulation", at: new Date().toISOString(), meta: { processName: "AnyDesk.exe" } },
+                { eventType: "remote_desktop", source: "agent", at: new Date().toISOString(), meta: { processName: "parsec.exe" } },
+              ],
+            },
+          ],
+          pagination: { page: 1, limit: 25, total: 1, totalPages: 1 },
+        },
+      });
+    });
+
+    render(
+      <MemoryRouter>
+        <AlertsConsole />
+      </MemoryRouter>
+    );
+
+    const card = await screen.findByTestId("alert-card-al1");
+    expect(card).toHaveTextContent(/Simulated Demo/i);
+    fireEvent.click(card);
+    const evidence = await screen.findByTestId("alert-evidence");
+    expect(evidence).toHaveTextContent(/prohibited app/i);
+    expect(evidence).toHaveTextContent(/AnyDesk\.exe/);
+    expect(evidence).toHaveTextContent(/Companion Agent/i);
+  });
+
+  test("AdminDashboard renders Companies, Users, Exams & System Health telemetry tabs", async () => {
+    useAuth.mockReturnValue({
+      user: { id: "adm1", email: "admin@examguard.test", role: "admin" },
+      company: null,
+      setUser: jest.fn(),
+      setCompany: jest.fn(),
+    });
+    cachedGet.mockImplementation((url) => {
+      if (url.startsWith("/admin/overview")) {
+        return Promise.resolve({
+          data: { companies: 2, pendingCompanies: 1, suspendedCompanies: 0, users: 5, exams: 3, publishedExams: 2, sessions: 4, activeSessions: 1, alerts: 1, openAlerts: 1 },
+        });
+      }
+      if (url.startsWith("/admin/system-health")) {
+        return Promise.resolve({
+          data: {
+            ok: true, pid: 1234, uptimeSec: 42, cpuCores: 4,
+            cpuUsage: { userMs: 12, systemMs: 5 },
+            db: "connected", redis: "disabled",
+            queue: { mode: "memory", queued: 0, processed: 7, dropped: 0 },
+            sseSubscribers: 2, activeSessions: 1,
+            memoryMB: { rss: 85, heapUsed: 42 },
+            recentErrors: [],
+          },
+        });
+      }
+      return Promise.resolve({ data: { companies: [], users: [], exams: [], alerts: [], logs: [], pagination: { page: 1, totalPages: 1, total: 0 } } });
+    });
+
+    render(
+      <MemoryRouter>
+        <AdminDashboard />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByTestId("admin-overview")).toBeInTheDocument();
+    expect(screen.getByTestId("admin-tab-exams")).toBeInTheDocument();
+    expect(screen.getByTestId("admin-tab-health")).toBeInTheDocument();
+
+    fireEvent.mouseDown(screen.getByTestId("admin-tab-health"));
+    fireEvent.click(screen.getByTestId("admin-tab-health"));
+    expect(await screen.findByTestId("admin-system-health")).toBeInTheDocument();
+    expect(screen.getByTestId("health-db")).toHaveTextContent("connected");
+    expect(screen.getByTestId("health-memory")).toHaveTextContent("85 / 42 MB");
+  });
+
+  test("ExamMonitor renders session rows with valid id keys", async () => {
+    http.get.mockImplementation((url) => {
+      if (url.startsWith("/exams/")) {
+        return Promise.resolve({
+          data: {
+            exam: {
+              _id: "ex1",
+              title: "Demo Exam",
+              monitoring: { fullscreenRequired: false, simulatorEnabled: true, thresholds: { medium: 40, high: 70, critical: 90 }, weights: {}, prohibitedList: [] },
+            },
+          },
+        });
+      }
+      return Promise.resolve({
+        data: {
+          sessions: [
+            {
+              id: "sess123",
+              candidate: { name: "Alice", email: "alice@test.com" },
+              status: "active",
+              startedAt: new Date().toISOString(),
+              endsAt: new Date(Date.now() + 600000).toISOString(),
+              riskScore: 45,
+              peakRiskScore: 45,
+              alertsCount: 1,
+            },
+          ],
+          pagination: { page: 1, limit: 25, total: 1, totalPages: 1 },
+        },
+      });
+    });
+
+    render(
+      <MemoryRouter>
+        <ExamMonitor />
+      </MemoryRouter>
+    );
+
+    const row = await screen.findByTestId("session-row-sess123");
+    expect(row).toHaveTextContent("alice@test.com");
+  });
+
+  test("ExamResults renders summary stats, analytics charts, and print button", async () => {
+    cachedGet.mockResolvedValue({
+      data: {
+        exam: { _id: "ex1", title: "Midterm", totalMarks: 100, resultVisibility: "immediate", resultsReleased: true },
+        summary: { completed: 1, totalSessions: 1, pendingManual: 0, flaggedSessions: 0, avgScore: 80 },
+        pagination: { page: 1, limit: 25, total: 1, totalPages: 1 },
+        rows: [
+          {
+            sessionId: "s1",
+            name: "Alice",
+            email: "alice@test.com",
+            status: "submitted",
+            totalScore: 80,
+            maxScore: 100,
+            breakdown: { mcq: 80 },
+            timeTakenMin: 12,
+            rank: 1,
+            securityStatus: "clear",
+            openAlerts: 0,
+            pendingManual: 0,
+          },
+        ],
+      },
+    });
+
+    render(
+      <MemoryRouter>
+        <ExamResults />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByTestId("exam-results-page")).toBeInTheDocument();
+    expect(screen.getByTestId("stat-avg-score")).toHaveTextContent("80");
+    expect(screen.getByTestId("results-analytics-charts")).toBeInTheDocument();
+    expect(screen.getByTestId("print-results-button")).toBeInTheDocument();
+  });
+
+  test("MediaMonitor requires consent and supports explicit opt-out", () => {
+    render(<MediaMonitor onEvent={jest.fn()} />);
+    expect(screen.getByTestId("media-consent-banner")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("media-skip-button"));
+    expect(screen.getByTestId("media-monitor-declined")).toBeInTheDocument();
+  });
+
+  test("ExamRunner blocks with Desktop Companion Agent gate until agent connects", async () => {
+    useAuth.mockReturnValue({
+      user: { id: "c1", email: "cand@test.com", role: "candidate" },
+      company: null,
+      setUser: jest.fn(),
+      setCompany: jest.fn(),
+    });
+    http.post.mockResolvedValue({
+      data: {
+        session: {
+          id: "sess-a1",
+          startedAt: new Date().toISOString(),
+          endsAt: new Date(Date.now() + 1800000).toISOString(),
+          status: "active",
+          agentStatus: "not_connected",
+        },
+        agentPairingToken: "agent-jwt-demo-token",
+        serverNow: new Date().toISOString(),
+        exam: {
+          id: "ex1",
+          title: "Proctored Assessment",
+          durationMinutes: 30,
+          sections: [],
+          monitoring: { fullscreenRequired: false, agentRequired: true },
+        },
+        questions: [{ id: "q1", type: "mcq", text: "Test question?", marks: 5, options: ["A", "B"], order: 0 }],
+        answers: {},
+      },
+    });
+
+    render(
+      <MemoryRouter>
+        <ExamRunner />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByTestId("agent-gate-overlay")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-auto-connect-button")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-token-preview")).toHaveTextContent("agent-jwt-demo-token");
+  });
+});

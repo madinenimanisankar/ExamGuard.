@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import { ShieldCheck, Monitor, FileSearch, Radar, ClipboardList, BarChart3, ArrowRight, ScanLine, Eye, Lock } from "lucide-react";
+import { ShieldCheck, Monitor, Radar, ClipboardList, BarChart3, ArrowRight, ScanLine, Eye, Lock } from "lucide-react";
 
 const FEATURES = [
   {

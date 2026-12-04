@@ -1,14 +1,35 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
-import http, { apiError, BACKEND_URL, cachedGet, invalidateCache } from "@/utils/api";
-import { RiskBadge, StatusPill } from "@/components/bits";
+import http, { apiError, SSE_URL, cachedGet, invalidateCache } from "@/utils/api";
+import { useDebouncedValue } from "@/hooks/use-debounce";
+import { RiskBadge, StatusPill, PaginationBar } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Radar, ShieldAlert, RefreshCw, Loader2 } from "lucide-react";
 
 const REVIEW_STATES = ["new", "under_review", "resolved", "inconclusive"];
 
+function resolveAlertSource(evidence = []) {
+  if (evidence.some((e) => e.source === "simulation")) {
+    return { label: "Simulated Demo", cls: "border-amber-200 bg-amber-50 text-amber-800" };
+  }
+  if (evidence.some((e) => e.source === "agent")) {
+    return { label: "Companion Agent", cls: "border-violet-200 bg-violet-50 text-violet-700" };
+  }
+  return { label: "Browser signal", cls: "border-emerald-200 bg-emerald-50 text-emerald-700" };
+}
+
+function sourceBadgeLabel(source) {
+  if (source === "simulation") return "Simulated Demo";
+  if (source === "agent") return "Companion Agent";
+  return "Browser signal";
+}
+
 export default function AlertsConsole() {
   const [alerts, setAlerts] = useState(null);
+  const [pagination, setPagination] = useState({ page: 1, limit: 25, total: 0, totalPages: 1 });
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 300);
   const [exams, setExams] = useState([]);
   const [examFilter, setExamFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
@@ -16,14 +37,18 @@ export default function AlertsConsole() {
   const [reviewing, setReviewing] = useState(false);
 
   const load = useCallback((force = false) => {
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ page: String(page), limit: "25" });
     if (examFilter) params.set("examId", examFilter);
     if (statusFilter) params.set("status", statusFilter);
-    const url = `/security/alerts${params.toString() ? `?${params.toString()}` : ""}`;
+    if (debouncedSearch) params.set("search", debouncedSearch);
+    const url = `/security/alerts?${params.toString()}`;
     cachedGet(url, { ttlMs: 8000, force })
-      .then(({ data }) => setAlerts(data.alerts))
+      .then(({ data }) => {
+        setAlerts(data.alerts);
+        if (data.pagination) setPagination(data.pagination);
+      })
       .catch((e) => toast.error(apiError(e)));
-  }, [examFilter, statusFilter]);
+  }, [examFilter, statusFilter, debouncedSearch, page]);
 
   useEffect(() => {
     cachedGet("/exams", { ttlMs: 20000 }).then(({ data }) => setExams(data.exams)).catch(() => {});
@@ -31,14 +56,34 @@ export default function AlertsConsole() {
 
   useEffect(() => { load(true); }, [load]);
 
-  // Real-time SSE stream so newly flagged alerts appear immediately without manual polling.
+  // Real-time SSE stream via direct SSE_URL with reconnect backoff
   useEffect(() => {
-    const url = `${BACKEND_URL}/api/security/stream${examFilter ? `?examId=${encodeURIComponent(examFilter)}` : ""}`;
-    const es = new EventSource(url, { withCredentials: true });
-    const onUpdate = () => load(true);
-    es.addEventListener("alert_update", onUpdate);
-    es.addEventListener("alert_reviewed", onUpdate);
-    return () => es.close();
+    let es = null;
+    let closed = false;
+    let retryTimer = null;
+    let backoffMs = 1000;
+    const connect = () => {
+      if (closed) return;
+      const url = `${SSE_URL}/api/security/stream${examFilter ? `?examId=${encodeURIComponent(examFilter)}` : ""}`;
+      es = new EventSource(url, { withCredentials: true });
+      es.addEventListener("connected", () => { backoffMs = 1000; });
+      const onUpdate = () => load(true);
+      es.addEventListener("alert_update", onUpdate);
+      es.addEventListener("alert_reviewed", onUpdate);
+      es.onerror = () => {
+        es.close();
+        if (!closed) {
+          retryTimer = setTimeout(connect, backoffMs);
+          backoffMs = Math.min(backoffMs * 2, 15000);
+        }
+      };
+    };
+    connect();
+    return () => {
+      closed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (es) es.close();
+    };
   }, [examFilter, load]);
 
   const review = async (alertId, status) => {
@@ -88,11 +133,19 @@ export default function AlertsConsole() {
       </div>
 
       <div className="mb-6 flex flex-wrap gap-3">
+        <input
+          type="search"
+          placeholder="Search candidate name or email…"
+          value={search}
+          onChange={(e) => { setSearch(e.target.value); setPage(1); }}
+          data-testid="alert-search-input"
+          className="w-full max-w-xs rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-700 shadow-2xs focus:border-blue-600 focus:outline-none"
+        />
         <select
           data-testid="alert-exam-filter"
           className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-2xs transition-colors hover:border-slate-300 focus:border-blue-600 focus:outline-none"
           value={examFilter}
-          onChange={(e) => setExamFilter(e.target.value)}
+          onChange={(e) => { setExamFilter(e.target.value); setPage(1); }}
         >
           <option value="">All examinations</option>
           {exams.map((x) => (
@@ -106,7 +159,7 @@ export default function AlertsConsole() {
           data-testid="alert-status-filter"
           className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-2xs transition-colors hover:border-slate-300 focus:border-blue-600 focus:outline-none"
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
+          onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
         >
           <option value="">All statuses</option>
           {REVIEW_STATES.map((s) => (
@@ -152,12 +205,14 @@ export default function AlertsConsole() {
                 <div className="flex flex-wrap items-center gap-2">
                   <RiskBadge level={a.riskLevel} score={a.riskScore} />
                   <StatusPill status={a.status} />
-                  <span
-                    className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-emerald-700"
-                    data-testid="alert-source-tag"
-                  >
-                    {a.evidence?.some((e) => e.source === "simulation") ? "Simulated demo" : "Browser signal"}
-                  </span>
+                  {(() => {
+                    const src = resolveAlertSource(a.evidence);
+                    return (
+                      <span className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tracking-wide ${src.cls}`} data-testid="alert-source-tag">
+                        {src.label}
+                      </span>
+                    );
+                  })()}
                 </div>
                 <p className="mt-3 text-base font-bold text-slate-900" data-testid="alert-candidate">
                   {a.candidateId?.email || "candidate"} — {a.examId?.title}
@@ -167,6 +222,7 @@ export default function AlertsConsole() {
                 </p>
               </button>
             ))}
+            <PaginationBar page={pagination.page} totalPages={pagination.totalPages} total={pagination.total} onPageChange={setPage} />
           </div>
 
           <div className="lg:col-span-2">
@@ -200,13 +256,18 @@ export default function AlertsConsole() {
                   {selected.evidence?.map((e, i) => (
                     <div
                       key={i}
-                      className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-700"
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-700"
                     >
                       <span className="font-medium">
                         {String(e.eventType || e.type || "event").replace(/_/g, " ")}
                         {e.meta?.processName ? ` — ${e.meta.processName}` : ""}
                       </span>
-                      <span className="text-slate-400">{new Date(e.at).toLocaleTimeString()}</span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${e.source === "simulation" ? "bg-amber-100 text-amber-800" : e.source === "agent" ? "bg-violet-100 text-violet-700" : "bg-emerald-100 text-emerald-800"}`}>
+                          {sourceBadgeLabel(e.source)}
+                        </span>
+                        <span className="text-slate-400">{new Date(e.at).toLocaleTimeString()}</span>
+                      </div>
                     </div>
                   ))}
                 </div>

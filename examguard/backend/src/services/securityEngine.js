@@ -20,11 +20,18 @@ const EVENT_TYPES = {
   shortcut_attempt: 'Blocked/monitored keyboard shortcut attempt',
   page_unload: 'Exam page refreshed or closed',
   multi_tab: 'Multiple exam tabs/windows detected',
+  multi_device: 'Concurrent exam session opened from another browser or device',
   multi_monitor: 'Extended/multiple monitor indicator',
+  camera_obscured: 'Webcam feed covered or too dark',
+  camera_lost: 'Webcam stream lost or revoked',
+  face_missing: 'Candidate face not detected in webcam frame',
+  multiple_faces: 'Multiple faces detected in webcam frame',
+  audio_activity: 'Sustained voice/audio activity detected',
+  agent_disconnected: 'Desktop Companion Agent disconnected during active exam',
   network_offline: 'Network connection interrupted',
-  prohibited_app: 'Prohibited application indicator (SIMULATED DEMO)',
-  remote_desktop: 'Remote desktop tool indicator (SIMULATED DEMO)',
-  screen_share: 'Screen sharing tool indicator (SIMULATED DEMO)',
+  prohibited_app: 'Prohibited application indicator',
+  remote_desktop: 'Remote desktop application indicator',
+  screen_share: 'Screen sharing application indicator',
   heartbeat: 'Session heartbeat',
 };
 
@@ -39,11 +46,18 @@ const EVENT_CATEGORIES = {
   shortcut_attempt: 'input',
   page_unload: 'navigation',
   multi_tab: 'navigation',
+  multi_device: 'navigation',
   multi_monitor: 'environment',
+  camera_obscured: 'environment',
+  camera_lost: 'environment',
+  face_missing: 'environment',
+  multiple_faces: 'environment',
+  audio_activity: 'environment',
+  agent_disconnected: 'agent',
   network_offline: 'connectivity',
-  prohibited_app: 'simulation',
-  remote_desktop: 'simulation',
-  screen_share: 'simulation',
+  prohibited_app: 'os_process',
+  remote_desktop: 'os_process',
+  screen_share: 'os_process',
 };
 
 const SIMULATION_TYPES = ['prohibited_app', 'remote_desktop', 'screen_share'];
@@ -58,7 +72,14 @@ const DEFAULT_WEIGHTS = {
   shortcut_attempt: 8,
   page_unload: 10,
   multi_tab: 25,
+  multi_device: 35,
   multi_monitor: 10,
+  camera_obscured: 15,
+  camera_lost: 20,
+  face_missing: 15,
+  multiple_faces: 30,
+  audio_activity: 12,
+  agent_disconnected: 45,
   network_offline: 0,
   prohibited_app: 70,
   remote_desktop: 80,
@@ -92,63 +113,7 @@ function countEffectiveEvents(events) {
   return counts;
 }
 
-async function processSecurityBatch({ exam, session, items }) {
-  if (!items || !items.length) return { events: [], riskScore: session.riskScore || 0, level: 'low', alert: null };
-
-  const latestAt = items.reduce((m, it) => (it.occurredAt > m ? it.occurredAt : m), items[0].occurredAt);
-  const nonHeartbeats = items.filter((it) => it.type !== 'heartbeat');
-
-  const docs = items.map((it) => ({
-    examId: exam._id,
-    sessionId: session._id,
-    candidateId: session.candidateId,
-    type: it.type,
-    source: it.source,
-    occurredAt: it.occurredAt,
-    meta: it.meta || {},
-    processedAt: new Date(),
-  }));
-
-  if (nonHeartbeats.length === 0) {
-    await Promise.all([
-      SecurityEvent.insertMany(docs, { ordered: false }),
-      ExamSession.updateOne({ _id: session._id }, { $set: { lastActivityAt: latestAt } }),
-    ]);
-    securityBus.publish(exam.companyId, {
-      type: 'heartbeat',
-      examId: String(exam._id),
-      sessionId: String(session._id),
-      lastActivityAt: latestAt,
-    });
-    return { events: docs, riskScore: session.riskScore || 0, level: levelFor(session.riskScore || 0, { ...DEFAULT_THRESHOLDS, ...(exam.monitoring?.thresholds || {}) }), alert: null };
-  }
-
-  const since = new Date(latestAt.getTime() - WINDOW_MINUTES * 60000);
-  const [inserted, priorRecent, existingAlert] = await Promise.all([
-    SecurityEvent.insertMany(docs, { ordered: false }),
-    SecurityEvent.find({
-      sessionId: session._id,
-      type: { $nin: ['heartbeat', 'network_offline'] },
-      occurredAt: { $gte: since },
-    })
-      .select('_id type source occurredAt meta')
-      .sort({ occurredAt: -1 })
-      .limit(100)
-      .lean(),
-    SecurityAlert.findOne({ sessionId: session._id, status: { $in: ['new', 'under_review'] } }),
-  ]);
-
-  // Combine newly inserted non-heartbeat docs with priorRecent if insertMany wasn't visible yet,
-  // avoiding duplicate _ids.
-  const seenIds = new Set(priorRecent.map((e) => String(e._id)));
-  const recent = [...priorRecent];
-  for (const ins of inserted) {
-    if (ins.type !== 'heartbeat' && ins.type !== 'network_offline' && !seenIds.has(String(ins._id))) {
-      recent.unshift({ _id: ins._id, type: ins.type, source: ins.source, occurredAt: ins.occurredAt, meta: ins.meta });
-    }
-  }
-  recent.sort((a, b) => new Date(b.occurredAt) - new Date(a.occurredAt));
-
+async function computeAndPersistRisk({ exam, session, recent, latestAt, fallbackType }) {
   const weights = { ...DEFAULT_WEIGHTS, ...(exam.monitoring?.weights || {}) };
   const th = { ...DEFAULT_THRESHOLDS, ...(exam.monitoring?.thresholds || {}) };
   const counts = countEffectiveEvents(recent);
@@ -171,11 +136,12 @@ async function processSecurityBatch({ exam, session, items }) {
 
   const score = Math.min(100, Math.round(rawScore));
   const level = levelFor(score, th);
+  const existingAlert = await SecurityAlert.findOne({ sessionId: session._id, status: { $in: ['new', 'under_review'] } });
   let alert = existingAlert;
   let newAlertCreated = false;
 
   if (score >= th.medium) {
-    const dominant = Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || nonHeartbeats[0].type;
+    const dominant = Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || fallbackType || 'mixed';
     const evidence = recent.slice(0, 10).map((e) => ({
       eventId: e._id,
       eventType: e.type,
@@ -227,7 +193,79 @@ async function processSecurityBatch({ exam, session, items }) {
     lastActivityAt: latestAt,
   });
 
-  return { events: inserted, riskScore: score, peakRiskScore, level, alert };
+  return { riskScore: score, peakRiskScore, level, alert };
+}
+
+async function recomputeSessionRisk({ exam, session, latestAt }) {
+  const since = new Date(latestAt.getTime() - WINDOW_MINUTES * 60000);
+  const recent = await SecurityEvent.find({
+    sessionId: session._id,
+    type: { $nin: ['heartbeat', 'network_offline'] },
+    occurredAt: { $gte: since },
+  })
+    .select('_id type source occurredAt meta')
+    .sort({ occurredAt: -1 })
+    .limit(100)
+    .lean();
+  return computeAndPersistRisk({ exam, session, recent, latestAt });
+}
+
+async function processSecurityBatch({ exam, session, items }) {
+  if (!items || !items.length) return { events: [], riskScore: session.riskScore || 0, level: 'low', alert: null };
+
+  const latestAt = items.reduce((m, it) => (it.occurredAt > m ? it.occurredAt : m), items[0].occurredAt);
+  const nonHeartbeats = items.filter((it) => it.type !== 'heartbeat');
+
+  const docs = items.map((it) => ({
+    examId: exam._id,
+    sessionId: session._id,
+    candidateId: session.candidateId,
+    type: it.type,
+    source: it.source,
+    occurredAt: it.occurredAt,
+    meta: it.meta || {},
+    processedAt: new Date(),
+  }));
+
+  if (nonHeartbeats.length === 0) {
+    await Promise.all([
+      SecurityEvent.insertMany(docs, { ordered: false }),
+      ExamSession.updateOne({ _id: session._id }, { $set: { lastActivityAt: latestAt } }),
+    ]);
+    securityBus.publish(exam.companyId, {
+      type: 'heartbeat',
+      examId: String(exam._id),
+      sessionId: String(session._id),
+      lastActivityAt: latestAt,
+    });
+    return { events: docs, riskScore: session.riskScore || 0, level: levelFor(session.riskScore || 0, { ...DEFAULT_THRESHOLDS, ...(exam.monitoring?.thresholds || {}) }), alert: null };
+  }
+
+  const since = new Date(latestAt.getTime() - WINDOW_MINUTES * 60000);
+  const [inserted, priorRecent] = await Promise.all([
+    SecurityEvent.insertMany(docs, { ordered: false }),
+    SecurityEvent.find({
+      sessionId: session._id,
+      type: { $nin: ['heartbeat', 'network_offline'] },
+      occurredAt: { $gte: since },
+    })
+      .select('_id type source occurredAt meta')
+      .sort({ occurredAt: -1 })
+      .limit(100)
+      .lean(),
+  ]);
+
+  const seenIds = new Set(priorRecent.map((e) => String(e._id)));
+  const recent = [...priorRecent];
+  for (const ins of inserted) {
+    if (ins.type !== 'heartbeat' && ins.type !== 'network_offline' && !seenIds.has(String(ins._id))) {
+      recent.unshift({ _id: ins._id, type: ins.type, source: ins.source, occurredAt: ins.occurredAt, meta: ins.meta });
+    }
+  }
+  recent.sort((a, b) => new Date(b.occurredAt) - new Date(a.occurredAt));
+
+  const res = await computeAndPersistRisk({ exam, session, recent, latestAt, fallbackType: nonHeartbeats[0].type });
+  return { events: inserted, ...res };
 }
 
 async function processSecurityEvent({ exam, session, type, source, meta, occurredAt }) {
@@ -239,4 +277,4 @@ async function processSecurityEvent({ exam, session, type, source, meta, occurre
   return { event: res.events[0], riskScore: res.riskScore, peakRiskScore: res.peakRiskScore, level: res.level, alert: res.alert };
 }
 
-module.exports = { EVENT_TYPES, SIMULATION_TYPES, DEFAULT_WEIGHTS, DEFAULT_THRESHOLDS, processSecurityEvent, processSecurityBatch };
+module.exports = { EVENT_TYPES, SIMULATION_TYPES, DEFAULT_WEIGHTS, DEFAULT_THRESHOLDS, processSecurityEvent, processSecurityBatch, recomputeSessionRisk };

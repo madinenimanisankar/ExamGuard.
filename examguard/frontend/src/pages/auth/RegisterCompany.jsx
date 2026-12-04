@@ -14,7 +14,7 @@ const Field = ({ label, id, ...props }) => (
 
 export default function RegisterCompany() {
   const navigate = useNavigate();
-  const { setUser } = useAuth();
+  const { setUser, setCompany } = useAuth();
   const [form, setForm] = useState({ companyName: "", hrName: "", email: "", password: "", website: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -28,6 +28,7 @@ export default function RegisterCompany() {
     try {
       const { data } = await http.post("/auth/company/register", form);
       setUser(data.user);
+      setCompany(data.company || null);
       if (data.debugVerifyUrl) toast.info("Email sending is in console mode — verify via the banner in your dashboard.");
       else toast.success("Verification email sent. Check your inbox.");
       navigate("/hr");

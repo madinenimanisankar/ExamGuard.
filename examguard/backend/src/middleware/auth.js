@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Exam = require('../models/Exam');
+const ExamSession = require('../models/ExamSession');
 const env = require('../config/env');
 const cache = require('../utils/cache');
 const { HttpError } = require('../utils/helpers');
@@ -8,25 +9,61 @@ const { HttpError } = require('../utils/helpers');
 const ACCESS_TTL_MS = 12 * 60 * 60 * 1000;
 const REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-function signAccessToken(user) {
-  return jwt.sign({ sub: user._id.toString(), role: user.role, type: 'access' }, env.jwtSecret, { expiresIn: '12h' });
-}
-
-function signRefreshToken(user) {
-  return jwt.sign({ sub: user._id.toString(), type: 'refresh' }, env.jwtSecret, { expiresIn: '7d' });
-}
-
-function setAuthCookies(res, user) {
+function cookieOptions(maxAge) {
   // Split-domain deployments (e.g. Vercel frontend + Render API) are cross-site,
   // so production uses SameSite=None + Secure; local dev keeps lax.
   const crossSite = env.nodeEnv === 'production';
-  res.cookie('access_token', signAccessToken(user), { httpOnly: true, sameSite: crossSite ? 'none' : 'lax', secure: crossSite, maxAge: ACCESS_TTL_MS });
-  res.cookie('refresh_token', signRefreshToken(user), { httpOnly: true, sameSite: crossSite ? 'none' : 'lax', secure: crossSite, maxAge: REFRESH_TTL_MS });
+  const opts = {
+    httpOnly: true,
+    sameSite: crossSite ? 'none' : 'lax',
+    secure: crossSite,
+    path: '/',
+  };
+  if (maxAge != null) opts.maxAge = maxAge;
+  return opts;
+}
+
+function signAccessToken(user) {
+  return jwt.sign(
+    { sub: user._id.toString(), role: user.role, tv: user.tokenVersion ?? 0, type: 'access' },
+    env.jwtSecret,
+    { expiresIn: '12h' }
+  );
+}
+
+function signRefreshToken(user) {
+  return jwt.sign(
+    { sub: user._id.toString(), tv: user.tokenVersion ?? 0, type: 'refresh' },
+    env.jwtSecret,
+    { expiresIn: '7d' }
+  );
+}
+
+function signAgentToken(user, session) {
+  const endsMs = session?.endsAt ? new Date(session.endsAt).getTime() : Date.now() + 3600000;
+  const remainingSec = Math.max(900, Math.ceil((endsMs - Date.now()) / 1000) + 900);
+  return jwt.sign(
+    {
+      sub: String(user._id || user),
+      sid: String(session._id),
+      eid: String(session.examId),
+      tv: user.tokenVersion ?? 0,
+      type: 'agent',
+    },
+    env.jwtSecret,
+    { expiresIn: remainingSec }
+  );
+}
+
+function setAuthCookies(res, user) {
+  res.cookie('access_token', signAccessToken(user), cookieOptions(ACCESS_TTL_MS));
+  res.cookie('refresh_token', signRefreshToken(user), cookieOptions(REFRESH_TTL_MS));
 }
 
 function clearAuthCookies(res) {
-  res.clearCookie('access_token');
-  res.clearCookie('refresh_token');
+  const opts = cookieOptions();
+  res.clearCookie('access_token', opts);
+  res.clearCookie('refresh_token', opts);
 }
 
 async function requireAuth(req, res, next) {
@@ -44,9 +81,21 @@ async function requireAuth(req, res, next) {
     const cacheKey = `user:${payload.sub}`;
     let user = cache.get(cacheKey);
     if (!user) {
-      user = await User.findById(payload.sub).select('_id name email role companyId emailVerified').lean();
+      user = await User.findById(payload.sub)
+        .select('_id name email role status companyId emailVerified tokenVersion')
+        .lean();
       if (!user) throw new HttpError(401, 'Account no longer exists');
       cache.set(cacheKey, user, 10000);
+    }
+    if (user.status === 'suspended' || user.status === 'disabled') {
+      cache.del(cacheKey);
+      throw new HttpError(403, `Your account is ${user.status}. Contact your platform administrator.`);
+    }
+    const tokenTv = payload.tv ?? 0;
+    const userTv = user.tokenVersion ?? 0;
+    if (tokenTv !== userTv) {
+      cache.del(cacheKey);
+      throw new HttpError(401, 'Session has been revoked. Please log in again.');
     }
     req.user = user;
     next();
@@ -84,4 +133,47 @@ async function scopedExam(req, res, next) {
   }
 }
 
-module.exports = { signAccessToken, signRefreshToken, setAuthCookies, clearAuthCookies, requireAuth, requireRole, requireHr, scopedExam };
+async function requireAgentAuth(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    if (!token) throw new HttpError(401, 'Agent pairing token required');
+    let payload;
+    try {
+      payload = jwt.verify(token, env.jwtSecret);
+    } catch {
+      throw new HttpError(401, 'Agent pairing token expired or invalid');
+    }
+    if (payload.type !== 'agent' || !payload.sid) throw new HttpError(401, 'Invalid agent token type');
+
+    const [user, session] = await Promise.all([
+      User.findById(payload.sub).select('_id email role status tokenVersion').lean(),
+      ExamSession.findById(payload.sid),
+    ]);
+    if (!user || user.status === 'suspended' || user.status === 'disabled' || (payload.tv ?? 0) !== (user.tokenVersion ?? 0)) {
+      throw new HttpError(401, 'Candidate session revoked');
+    }
+    if (!session || String(session.candidateId) !== String(user._id) || session.status !== 'active') {
+      throw new HttpError(409, 'Exam session is not active');
+    }
+    req.user = user;
+    req.agentSession = session;
+    next();
+  } catch (e) {
+    next(e);
+  }
+}
+
+module.exports = {
+  cookieOptions,
+  signAccessToken,
+  signRefreshToken,
+  signAgentToken,
+  setAuthCookies,
+  clearAuthCookies,
+  requireAuth,
+  requireAgentAuth,
+  requireRole,
+  requireHr,
+  scopedExam,
+};

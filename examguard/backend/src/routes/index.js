@@ -1,19 +1,52 @@
 const router = require('express').Router();
 const rateLimit = require('express-rate-limit');
+const mongoose = require('mongoose');
 const auth = require('../controllers/authController');
 const exams = require('../controllers/examController');
 const questions = require('../controllers/questionController');
 const invitations = require('../controllers/invitationController');
 const attempts = require('../controllers/attemptController');
 const security = require('../controllers/securityController');
+const agent = require('../controllers/agentController');
 const results = require('../controllers/resultController');
 const admin = require('../controllers/adminController');
-const { requireAuth, requireRole, requireHr, scopedExam } = require('../middleware/auth');
+const eventQueue = require('../services/eventQueue');
+const securityBus = require('../services/securityBus');
+const redis = require('../services/redisClient');
+const { requireAuth, requireAgentAuth, requireRole, requireHr, scopedExam } = require('../middleware/auth');
 
-const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 150, standardHeaders: true, legacyHeaders: false });
-const eventLimiter = rateLimit({ windowMs: 60 * 1000, limit: 120, standardHeaders: true, legacyHeaders: false });
+// Campus/NAT-safe rate limiters: key by userId when authenticated, or ip+email on auth.
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: parseInt(process.env.AUTH_RATE_LIMIT || '1500', 10),
+  keyGenerator: (req) => {
+    const email = String(req.body?.email || '').toLowerCase().trim();
+    return email ? `${req.ip}:${email}` : req.ip;
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+const eventLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 240,
+  keyGenerator: (req) => String(req.user?._id || req.ip),
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+let shuttingDown = false;
+router.setShuttingDown = (v) => { shuttingDown = v; };
 
 router.get('/health', (req, res) => res.json({ ok: true, service: 'examguard-api' }));
+router.get('/ready', async (req, res) => {
+  const dbReady = mongoose.connection.readyState === 1;
+  const redisReady = redis.isEnabled() ? await redis.ping().catch(() => false) : null;
+  const ok = !shuttingDown && dbReady && (redisReady === null || redisReady === true);
+  res.status(ok ? 200 : 503).json({
+    ok,
+    db: dbReady ? 'connected' : 'disconnected',
+  });
+});
 
 // ---- Authentication ----
 router.post('/auth/company/register', authLimiter, auth.registerCompany);
@@ -22,6 +55,7 @@ router.post('/auth/candidate/register', authLimiter, auth.candidateRegister);
 router.post('/auth/login', authLimiter, auth.login);
 router.post('/auth/refresh', authLimiter, auth.refresh);
 router.post('/auth/logout', auth.logout);
+router.post('/auth/logout-all', requireAuth, auth.logoutAll);
 router.get('/auth/me', requireAuth, auth.me);
 router.post('/auth/forgot-password', authLimiter, auth.forgotPassword);
 router.post('/auth/reset-password', authLimiter, auth.resetPassword);
@@ -61,8 +95,8 @@ router.post('/exams/:examId/invitations/:id/revoke', invitations.revoke);
 // ---- HR: security monitoring ----
 router.post('/exams/:examId/security/simulate', security.simulate);
 // Layer A/C: candidate browser events
-router.post('/security/events', eventLimiter, requireAuth, requireRole('candidate'), security.postEvent);
-router.post('/security/events/batch', eventLimiter, requireAuth, requireRole('candidate'), security.postBatch);
+router.post('/security/events', requireAuth, requireRole('candidate'), eventLimiter, security.postEvent);
+router.post('/security/events/batch', requireAuth, requireRole('candidate'), eventLimiter, security.postBatch);
 router.get('/security/stream', requireAuth, requireHr, security.stream);
 router.get('/security/alerts', requireAuth, requireHr, security.alerts);
 router.get('/security/alerts/:id', requireAuth, requireHr, security.alertDetail);
@@ -80,17 +114,32 @@ router.get('/results/sessions/:sessionId', requireAuth, requireHr, results.forSe
 // ---- Candidate attempts ----
 router.post('/attempts/:examId/start', requireAuth, requireRole('candidate'), attempts.start);
 router.get('/attempts/session/:id', requireAuth, requireRole('candidate'), attempts.getSession);
+router.get('/attempts/session/:id/agent-status', requireAuth, requireRole('candidate'), attempts.agentStatus);
+router.post('/attempts/session/:id/agent-token', requireAuth, requireRole('candidate'), attempts.agentToken);
 router.put('/attempts/session/:id/answers', requireAuth, requireRole('candidate'), attempts.saveAnswer);
+router.post('/attempts/session/:id/next-section', requireAuth, requireRole('candidate'), attempts.nextSection);
 router.post('/attempts/session/:id/submit', requireAuth, requireRole('candidate'), attempts.submit);
 router.get('/attempts/my', requireAuth, requireRole('candidate'), attempts.myRegistrations);
 router.get('/attempts/my-result/:examId', requireAuth, requireRole('candidate'), attempts.myResult);
 
+// ---- Desktop Companion Agent (signed session-scoped JWT) ----
+router.post('/agent/heartbeat', requireAgentAuth, agent.heartbeat);
+router.post('/agent/telemetry', eventLimiter, requireAgentAuth, agent.telemetry);
+
 // ---- Platform admin ----
 router.get('/admin/overview', requireAuth, requireRole('admin'), admin.overview);
 router.get('/admin/companies', requireAuth, requireRole('admin'), admin.companies);
+router.get('/admin/companies/:id', requireAuth, requireRole('admin'), admin.companyDetail);
 router.post('/admin/companies/:id/verify', requireAuth, requireRole('admin'), admin.verifyCompany);
 router.get('/admin/users', requireAuth, requireRole('admin'), admin.users);
+router.get('/admin/users/:id', requireAuth, requireRole('admin'), admin.userDetail);
+router.patch('/admin/users/:id/status', requireAuth, requireRole('admin'), admin.updateUserStatus);
+router.patch('/admin/users/:id/role', requireAuth, requireRole('admin'), admin.updateUserRole);
+router.post('/admin/users/:id/revoke-sessions', requireAuth, requireRole('admin'), admin.revokeUserSessions);
+router.get('/admin/exams', requireAuth, requireRole('admin'), admin.exams);
+router.get('/admin/exams/:examId/report', requireAuth, requireRole('admin'), admin.examReport);
 router.get('/admin/audit-logs', requireAuth, requireRole('admin'), admin.auditLogs);
 router.get('/admin/alerts', requireAuth, requireRole('admin'), admin.alertsOverview);
+router.get('/admin/system-health', requireAuth, requireRole('admin'), admin.systemHealth);
 
 module.exports = router;

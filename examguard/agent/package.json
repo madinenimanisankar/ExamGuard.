@@ -1,0 +1,14 @@
+{
+  "name": "examguard-companion-agent",
+  "version": "1.0.0",
+  "description": "ExamGuard Desktop Companion Agent for OS-level remote desktop and prohibited application detection (Parsec, TightVNC, AnyDesk, TeamViewer, RustDesk, RDP).",
+  "private": true,
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test tests/scanner.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

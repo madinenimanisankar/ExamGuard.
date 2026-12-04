@@ -4,9 +4,88 @@ const Question = require('../models/Question');
 const Registration = require('../models/Registration');
 const Submission = require('../models/Submission');
 const evaluator = require('../services/evaluator');
+const securityEngine = require('../services/securityEngine');
+const { finalizeSessionSubmissions } = require('../services/sessionSweeper');
+const cache = require('../utils/cache');
+const { signAgentToken } = require('../middleware/auth');
 const { HttpError, asyncHandler, logAuditAsync } = require('../utils/helpers');
 
 const SUBMIT_GRACE_SECONDS = 60;
+const AGENT_STALE_MS = 35000;
+
+async function resolveAgentState(exam, session, now = new Date()) {
+  const agentRequired = exam?.monitoring?.agentRequired !== false;
+  let status = session.agentStatus || 'not_connected';
+  if (status === 'active') {
+    const lastMs = session.agentLastSeenAt ? new Date(session.agentLastSeenAt).getTime() : 0;
+    if (!lastMs || now.getTime() - lastMs > AGENT_STALE_MS) {
+      status = 'stale';
+      const flipped = await ExamSession.findOneAndUpdate(
+        { _id: session._id, agentStatus: 'active' },
+        { $set: { agentStatus: 'stale' } }
+      );
+      if (flipped) {
+        session.agentStatus = 'stale';
+        securityEngine
+          .processSecurityEvent({
+            exam,
+            session,
+            type: 'agent_disconnected',
+            source: 'agent',
+            meta: { detail: 'Companion Agent heartbeat timed out (>35s)' },
+            occurredAt: now,
+          })
+          .catch(() => {});
+      }
+    }
+  }
+  return { agentRequired, agentStatus: status, agentLastSeenAt: session.agentLastSeenAt || null };
+}
+
+function extractClientLockId(req) {
+  const raw = req.headers?.['x-exam-client-id'] || req.body?.clientLockId;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().slice(0, 80);
+  return trimmed || null;
+}
+
+function computeSectionDeadline(exam, session) {
+  const sections = exam?.sections || [];
+  if (!sections.length) return null;
+  const idx = session.currentSection || 0;
+  const sec = sections[idx];
+  if (!sec || !sec.timeLimitMinutes) return null;
+  const startedMap = session.sectionStartedAt;
+  const rawStart = startedMap?.get ? startedMap.get(String(idx)) : startedMap?.[String(idx)];
+  const secStart = rawStart ? new Date(rawStart) : new Date(session.startedAt);
+  const rawEnd = new Date(secStart.getTime() + Number(sec.timeLimitMinutes) * 60000);
+  return new Date(Math.min(rawEnd.getTime(), new Date(session.endsAt).getTime()));
+}
+
+async function checkClientLock(req, exam, session, incomingId) {
+  if (!incomingId) return;
+  if (!session.clientLockId) {
+    session.clientLockId = incomingId;
+    await ExamSession.updateOne({ _id: session._id }, { $set: { clientLockId: incomingId } });
+    return;
+  }
+  if (session.clientLockId !== incomingId) {
+    const prev = session.clientLockId;
+    session.clientLockId = incomingId;
+    await ExamSession.updateOne({ _id: session._id }, { $set: { clientLockId: incomingId } });
+    cache.del(`sess:${session._id}`);
+    securityEngine
+      .processSecurityEvent({
+        exam,
+        session,
+        type: 'multi_device',
+        source: 'browser',
+        meta: { detail: `Session switched client (${prev.slice(0, 8)} -> ${incomingId.slice(0, 8)})` },
+        occurredAt: new Date(),
+      })
+      .catch(() => {});
+  }
+}
 
 function sanitizeQuestion(q) {
   const out = {
@@ -34,25 +113,46 @@ async function loadOwnSession(req) {
   return session;
 }
 
+async function loadExamAndQuestionsCached(examId) {
+  const examKey = `exam:pub:${examId}`;
+  const qKey = `questions:pub:${examId}`;
+  let exam = cache.get(examKey);
+  let questions = cache.get(qKey);
+  if (!exam || !questions) {
+    const [freshExam, rawQuestions] = await Promise.all([
+      exam ? Promise.resolve(exam) : Exam.findById(examId).lean(),
+      questions ? Promise.resolve(null) : Question.find({ examId }).sort({ order: 1 }).lean(),
+    ]);
+    exam = freshExam;
+    if (exam) cache.set(examKey, exam, 15000);
+    if (!questions && rawQuestions) {
+      questions = rawQuestions.map(sanitizeQuestion);
+      cache.set(qKey, questions, 30000);
+    }
+  }
+  return { exam, questions: questions || [] };
+}
+
 exports.start = asyncHandler(async (req, res) => {
-  const exam = await Exam.findById(req.params.examId).lean();
+  const { exam, questions } = await loadExamAndQuestionsCached(req.params.examId);
   if (!exam || exam.status !== 'published') throw new HttpError(409, 'This examination is not open');
   const now = new Date();
-  if (now < exam.startAt) throw new HttpError(409, `This examination opens on ${exam.startAt.toISOString()}`);
-  if (now > exam.endAt) throw new HttpError(409, 'The examination window has closed');
+  if (now < new Date(exam.startAt)) throw new HttpError(409, `This examination opens on ${new Date(exam.startAt).toISOString()}`);
+  if (now > new Date(exam.endAt)) throw new HttpError(409, 'The examination window has closed');
 
-  const [registration, existingSession, rawQuestions] = await Promise.all([
+  const [registration, existingSession] = await Promise.all([
     Registration.findOne({ examId: exam._id, candidateId: req.user._id }).select('_id').lean(),
     ExamSession.findOne({ examId: exam._id, candidateId: req.user._id }),
-    Question.find({ examId: exam._id }).sort({ order: 1 }).lean(),
   ]);
   if (!registration) throw new HttpError(403, 'You are not registered for this examination');
 
+  const clientLockId = extractClientLockId(req);
   let session = existingSession;
   let answers = {};
   if (session) {
     if (session.status === 'submitted') throw new HttpError(409, 'You have already submitted this examination');
     if (session.endsAt > now) {
+      await checkClientLock(req, exam, session, clientLockId);
       const subs = await Submission.find({ sessionId: session._id }).select('questionId answer').lean();
       answers = Object.fromEntries(subs.map((s) => [String(s.questionId), { selected: s.answer?.selected ?? null, code: s.answer?.code || '', language: s.answer?.language || '', text: s.answer?.text || '' }]));
     } else {
@@ -62,14 +162,44 @@ exports.start = asyncHandler(async (req, res) => {
     }
   } else {
     const endsAt = new Date(Math.min(now.getTime() + exam.durationMinutes * 60000, new Date(exam.endAt).getTime()));
-    session = await ExamSession.create({ examId: exam._id, candidateId: req.user._id, registrationId: registration._id, startedAt: now, endsAt });
+    const secStart = exam.sections?.length ? { '0': now } : {};
+    session = await ExamSession.create({
+      examId: exam._id,
+      candidateId: req.user._id,
+      registrationId: registration._id,
+      startedAt: now,
+      endsAt,
+      clientLockId,
+      currentSection: 0,
+      sectionStartedAt: secStart,
+    });
     logAuditAsync(req, 'attempt.start', { targetType: 'exam', targetId: exam._id });
   }
-  const questions = rawQuestions.map(sanitizeQuestion);
+  const sectionEndsAt = computeSectionDeadline(exam, session);
+  const agentState = await resolveAgentState(exam, session, now);
   res.json({
-    session: { id: session._id, startedAt: session.startedAt, endsAt: session.endsAt, status: session.status },
+    session: {
+      id: session._id,
+      startedAt: session.startedAt,
+      endsAt: session.endsAt,
+      status: session.status,
+      currentSection: session.currentSection || 0,
+      sectionEndsAt,
+      agentStatus: agentState.agentStatus,
+      agentLastSeenAt: agentState.agentLastSeenAt,
+    },
+    agentPairingToken: signAgentToken(req.user, session),
     serverNow: now,
-    exam: { id: exam._id, title: exam.title, durationMinutes: exam.durationMinutes, sections: exam.sections, monitoring: { fullscreenRequired: exam.monitoring?.fullscreenRequired || false } },
+    exam: {
+      id: exam._id,
+      title: exam.title,
+      durationMinutes: exam.durationMinutes,
+      sections: exam.sections,
+      monitoring: {
+        fullscreenRequired: exam.monitoring?.fullscreenRequired || false,
+        agentRequired: agentState.agentRequired,
+      },
+    },
     questions,
     answers,
   });
@@ -87,15 +217,55 @@ exports.getSession = asyncHandler(async (req, res) => {
     Question.find({ examId: session.examId }).sort({ order: 1 }).lean(),
     Submission.find({ sessionId: session._id }).select('questionId answer').lean(),
   ]);
+  await checkClientLock(req, exam, session, extractClientLockId(req));
   const questions = rawQuestions.map(sanitizeQuestion);
   const answers = Object.fromEntries(subs.map((s) => [String(s.questionId), { selected: s.answer?.selected ?? null, code: s.answer?.code || '', language: s.answer?.language || '', text: s.answer?.text || '' }]));
+  const sectionEndsAt = computeSectionDeadline(exam, session);
+  const agentState = await resolveAgentState(exam, session, now);
   res.json({
-    session: { id: session._id, startedAt: session.startedAt, endsAt: session.endsAt, status: session.status },
+    session: {
+      id: session._id,
+      startedAt: session.startedAt,
+      endsAt: session.endsAt,
+      status: session.status,
+      currentSection: session.currentSection || 0,
+      sectionEndsAt,
+      agentStatus: agentState.agentStatus,
+      agentLastSeenAt: agentState.agentLastSeenAt,
+    },
+    agentPairingToken: signAgentToken(req.user, session),
     serverNow: now,
-    exam: { id: exam._id, title: exam.title, durationMinutes: exam.durationMinutes, sections: exam.sections, monitoring: { fullscreenRequired: exam.monitoring?.fullscreenRequired || false } },
+    exam: {
+      id: exam._id,
+      title: exam.title,
+      durationMinutes: exam.durationMinutes,
+      sections: exam.sections,
+      monitoring: {
+        fullscreenRequired: exam.monitoring?.fullscreenRequired || false,
+        agentRequired: agentState.agentRequired,
+      },
+    },
     questions,
     answers,
   });
+});
+
+exports.agentStatus = asyncHandler(async (req, res) => {
+  const session = await loadOwnSession(req);
+  const key = `exam:pub:${session.examId}`;
+  let exam = cache.get(key);
+  if (!exam) {
+    exam = await Exam.findById(session.examId).select('_id companyId monitoring').lean();
+    if (exam) cache.set(key, exam, 15000);
+  }
+  const state = await resolveAgentState(exam, session, new Date());
+  res.json(state);
+});
+
+exports.agentToken = asyncHandler(async (req, res) => {
+  const session = await loadOwnSession(req);
+  if (session.status !== 'active') throw new HttpError(409, 'This exam session is no longer active');
+  res.json({ agentPairingToken: signAgentToken(req.user, session) });
 });
 
 exports.saveAnswer = asyncHandler(async (req, res) => {
@@ -103,10 +273,27 @@ exports.saveAnswer = asyncHandler(async (req, res) => {
   const now = new Date();
   if (session.status !== 'active' || session.endsAt < now) throw new HttpError(409, 'This exam session is no longer active');
   const { questionId, answer } = req.body || {};
-  const [q] = await Promise.all([
-    Question.findOne({ _id: questionId, examId: session.examId }).select('marks').lean(),
+  const [q, loaded] = await Promise.all([
+    Question.findOne({ _id: questionId, examId: session.examId }).select('marks section').lean(),
+    loadExamAndQuestionsCached(session.examId),
   ]);
   if (!q) throw new HttpError(404, 'Question not found in this examination');
+  const exam = loaded?.exam;
+  const agentState = await resolveAgentState(exam, session, now);
+  if (agentState.agentRequired && agentState.agentStatus !== 'active') {
+    throw new HttpError(403, 'ExamGuard Desktop Companion Agent must be running and connected before saving answers');
+  }
+  if (exam?.sections?.some((s) => s.timeLimitMinutes > 0)) {
+    const curSec = session.currentSection || 0;
+    if ((q.section || 0) !== curSec) {
+      throw new HttpError(409, 'This question belongs to a different section and cannot be edited right now');
+    }
+    const secEnd = computeSectionDeadline(exam, session);
+    if (secEnd && now.getTime() > secEnd.getTime() + 5000) {
+      throw new HttpError(409, 'Time for the current section has expired');
+    }
+  }
+  await checkClientLock(req, exam, session, extractClientLockId(req));
   const clean = {
     selected: answer?.selected == null ? null : Number(answer.selected),
     code: String(answer?.code || '').slice(0, 50000),
@@ -124,6 +311,23 @@ exports.saveAnswer = asyncHandler(async (req, res) => {
   res.json({ saved: true, serverNow: now });
 });
 
+exports.nextSection = asyncHandler(async (req, res) => {
+  const session = await loadOwnSession(req);
+  const now = new Date();
+  if (session.status !== 'active' || session.endsAt < now) throw new HttpError(409, 'This exam session is no longer active');
+  const { exam } = await loadExamAndQuestionsCached(session.examId);
+  const totalSections = exam?.sections?.length || 0;
+  const cur = session.currentSection || 0;
+  if (cur + 1 >= totalSections) throw new HttpError(409, 'Already on the final section');
+  const next = cur + 1;
+  session.currentSection = next;
+  if (session.sectionStartedAt?.set) session.sectionStartedAt.set(String(next), now);
+  else session.sectionStartedAt = { ...(session.sectionStartedAt || {}), [String(next)]: now };
+  await session.save();
+  const sectionEndsAt = computeSectionDeadline(exam, session);
+  res.json({ currentSection: next, sectionEndsAt, serverNow: now });
+});
+
 exports.submit = asyncHandler(async (req, res) => {
   const session = await loadOwnSession(req);
   const now = new Date();
@@ -134,51 +338,21 @@ exports.submit = asyncHandler(async (req, res) => {
     throw new HttpError(409, 'The examination time is over and your saved answers were recorded');
   }
   const [exam, questions, subs] = await Promise.all([
-    Exam.findById(session.examId).select('resultVisibility resultsReleased').lean(),
+    Exam.findById(session.examId).select('resultVisibility resultsReleased negativeMarking').lean(),
     Question.find({ examId: session.examId }).sort({ order: 1 }).lean(),
     Submission.find({ sessionId: session._id }),
   ]);
-  const subByQ = new Map(subs.map((s) => [String(s.questionId), s]));
-
-  let autoScore = 0;
-  let pendingReview = 0;
-  const evalOps = [];
-  for (const q of questions) {
-    let sub = subByQ.get(String(q._id));
-    const answer = sub?.answer || { selected: null, code: '', language: 'javascript', text: '' };
-    const result = await evaluator.evaluateSubmission(q, answer);
-    const evaluatedAt = new Date();
-    if (!sub) {
-      evalOps.push(
-        Submission.findOneAndUpdate(
-          { sessionId: session._id, questionId: q._id },
-          {
-            $setOnInsert: { answer, maxScore: q.marks, candidateId: req.user._id, examId: session.examId },
-            $set: { status: result.status, score: result.score, autoFeedback: result.feedback, evaluatedAt },
-          },
-          { upsert: true }
-        )
-      );
-    } else {
-      sub.status = result.status;
-      sub.score = result.score;
-      sub.maxScore = q.marks;
-      sub.autoFeedback = result.feedback;
-      sub.evaluatedAt = evaluatedAt;
-      evalOps.push(sub.save());
-    }
-    if (result.status === 'evaluated') autoScore += result.score;
-    else pendingReview += 1;
-  }
+  const { autoScore, pendingReview } = await finalizeSessionSubmissions(session, questions, subs, exam);
   session.status = 'submitted';
   session.submittedAt = now;
-  await Promise.all([...evalOps, session.save()]);
+  await session.save();
+  cache.del(`sess:${session._id}`);
   logAuditAsync(req, 'attempt.submit', { targetType: 'exam', targetId: session.examId, meta: { autoScore, pendingReview } });
   const scoreVisible = exam?.resultVisibility === 'immediate' || exam?.resultsReleased;
   res.json({
     message: 'Examination submitted successfully',
     summary: {
-      ...(scoreVisible ? { autoScore: Math.round(autoScore * 100) / 100 } : {}),
+      ...(scoreVisible ? { autoScore } : {}),
       pendingReview,
       questions: questions.length,
     },

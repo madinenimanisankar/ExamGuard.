@@ -1,0 +1,19 @@
+# ExamGuard Desktop Companion Agent
+
+Lightweight OS-level proctoring companion service that runs locally on Windows, macOS, or Linux alongside the candidate's browser.
+
+## What It Genuinely Detects
+1. **Remote Desktop & VNC Processes (`tasklist` / `ps`):** `parsecd.exe` / `pservice.exe` (Parsec), `tvnserver.exe` / `tvnviewer.exe` (TightVNC), `AnyDesk.exe`, `TeamViewer.exe`, `rustdesk.exe`, `remoting_host.exe` (Chrome Remote Desktop), `mstsc.exe` (RDP), `ultraviewer`, `nxserver`, plus any custom terms configured in the exam's `prohibitedList`.
+2. **Active Remote Desktop Network Sockets (`netstat` / `ss`):** TCP listeners and established connections on `3389` (RDP), `5800`/`5900`/`5901` (TightVNC / VNC), `5938` (TeamViewer), and `7070` (AnyDesk).
+3. **Windows Remote Session & Virtual Display Drivers:** Win32 `TerminalServerSession` (`SM_REMOTESESSION`) and virtual display adapters (`Parsec Virtual Display Adapter`, TightVNC Mirage Driver).
+
+## Usage
+
+```bash
+cd agent
+npm start
+```
+
+Or on Windows, double-click `start-agent.bat`.
+
+Then click **Connect Local Agent** inside the ExamGuard exam screen (or open `http://127.0.0.1:47123/` to paste a session pairing token manually when taking an HTTPS exam).

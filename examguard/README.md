@@ -68,6 +68,11 @@ copy .env.example .env        # then edit: set JWT_SECRET to 64 random hex chars
 npm install
 npm run seed                  # creates admin, demo companies, exam, candidates
 npm run dev                   # API on http://localhost:5000
+# Or run multi-worker cluster mode:
+# npm run start:cluster
+
+# Or scale horizontally with Docker + Nginx LB + Redis:
+# docker compose up --build --scale api=3
 
 # 2) Frontend (second terminal)
 cd examguard/frontend

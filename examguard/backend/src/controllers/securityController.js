@@ -1,9 +1,11 @@
 const ExamSession = require('../models/ExamSession');
 const Exam = require('../models/Exam');
+const User = require('../models/User');
 const SecurityEvent = require('../models/SecurityEvent');
 const SecurityAlert = require('../models/SecurityAlert');
 const engine = require('../services/securityEngine');
 const securityBus = require('../services/securityBus');
+const eventQueue = require('../services/eventQueue');
 const cache = require('../utils/cache');
 const { HttpError, asyncHandler, logAuditAsync } = require('../utils/helpers');
 const { scopedExam } = require('../middleware/auth');
@@ -23,9 +25,14 @@ function sanitizeMeta(meta) {
 }
 
 async function loadActiveSessionAndExam(sessionId, candidateId) {
-  const session = await ExamSession.findById(sessionId)
-    .select('_id examId candidateId status riskScore peakRiskScore alertsCount')
-    .lean();
+  const sessKey = `sess:${sessionId}`;
+  let session = cache.get(sessKey);
+  if (!session) {
+    session = await ExamSession.findById(sessionId)
+      .select('_id examId candidateId status riskScore peakRiskScore alertsCount')
+      .lean();
+    if (session && session.status === 'active') cache.set(sessKey, session, 10000);
+  }
   if (!session || String(session.candidateId) !== String(candidateId)) {
     throw new HttpError(404, 'Exam session not found');
   }
@@ -55,7 +62,7 @@ function isThrottled(sessionId, type) {
   return false;
 }
 
-// Layer A/B single event ingestion: fast in-memory burst dedup + cached exam rules.
+// Layer A/B single event ingestion: queued asynchronously for high concurrency.
 exports.postEvent = asyncHandler(async (req, res) => {
   const { sessionId, type, meta } = req.body || {};
   if (!engine.EVENT_TYPES[type]) throw new HttpError(400, 'Unknown security event type');
@@ -69,11 +76,23 @@ exports.postEvent = asyncHandler(async (req, res) => {
   }
 
   const occurredAt = normalizeOccurredAt(req.body?.occurredAt);
-  await engine.processSecurityEvent({ exam, session, type, source: 'browser', meta: sanitizeMeta(meta), occurredAt });
-  res.json({ ok: true });
+  try {
+    await eventQueue.enqueue({
+      exam,
+      session,
+      items: [{ type, source: 'browser', meta: sanitizeMeta(meta), occurredAt }],
+    });
+  } catch (err) {
+    if (err.code === 'QUEUE_OVERLOAD' || err.code === 'DISTRIBUTED_QUEUE_UNAVAILABLE') {
+      res.setHeader('Retry-After', '3');
+      throw err;
+    }
+    throw err;
+  }
+  res.status(202).json({ ok: true, queued: true });
 });
 
-// Layer A/B batched event ingestion: processes multiple buffered events in 1 DB cycle.
+// Layer A/B batched event ingestion: queues up to 25 events in 1 cycle.
 exports.postBatch = asyncHandler(async (req, res) => {
   const { sessionId, events } = req.body || {};
   if (!sessionId) throw new HttpError(400, 'sessionId is required');
@@ -94,12 +113,20 @@ exports.postBatch = asyncHandler(async (req, res) => {
     });
   }
   if (accepted.length > 0) {
-    await engine.processSecurityBatch({ exam, session, items: accepted });
+    try {
+      await eventQueue.enqueue({ exam, session, items: accepted });
+    } catch (err) {
+      if (err.code === 'QUEUE_OVERLOAD' || err.code === 'DISTRIBUTED_QUEUE_UNAVAILABLE') {
+        res.setHeader('Retry-After', '3');
+        throw err;
+      }
+      throw err;
+    }
   }
-  res.json({ ok: true, accepted: accepted.length });
+  res.status(202).json({ ok: true, accepted: accepted.length, queued: accepted.length > 0 });
 });
 
-// HR demo simulator: injects a clearly-labeled SIMULATED device-level event.
+// HR demo simulator: injects a clearly-labeled SIMULATED device-level event immediately.
 exports.simulate = asyncHandler(async (req, res) => {
   const exam = req.exam;
   if (!exam.monitoring?.simulatorEnabled) throw new HttpError(403, 'Simulation mode is disabled for this examination');
@@ -131,8 +158,23 @@ exports.alerts = asyncHandler(async (req, res) => {
   const filter = { companyId: req.user.companyId };
   if (req.query.examId) filter.examId = req.query.examId;
   if (req.query.status) filter.status = req.query.status;
-  const alerts = await SecurityAlert.find(filter).sort({ createdAt: -1 }).limit(100).populate('candidateId', 'name email').populate('examId', 'title').lean();
-  res.json({ alerts });
+  if (req.query.search) {
+    const q = String(req.query.search).trim().slice(0, 80);
+    if (q) {
+      const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const matchedUsers = await User.find({ $or: [{ email: rx }, { name: rx }] }).select('_id').limit(100).lean();
+      filter.candidateId = { $in: matchedUsers.map((u) => u._id) };
+    }
+  }
+  const page = Math.max(1, parseInt(req.query.page || '1', 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit || '50', 10) || 50));
+  const skip = (page - 1) * limit;
+
+  const [alerts, total] = await Promise.all([
+    SecurityAlert.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).populate('candidateId', 'name email').populate('examId', 'title').lean(),
+    SecurityAlert.countDocuments(filter),
+  ]);
+  res.json({ alerts, pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) } });
 });
 
 exports.alertDetail = asyncHandler(async (req, res) => {
@@ -162,13 +204,29 @@ exports.sessions = asyncHandler(async (req, res) => {
   if (req.query.examId) examFilter._id = req.query.examId;
   const exams = await Exam.find(examFilter).select('_id title').lean();
   const examMap = new Map(exams.map((e) => [String(e._id), e.title]));
-  const sessions = exams.length
-    ? await ExamSession.find({ examId: { $in: exams.map((e) => e._id) } })
-        .sort({ startedAt: -1 })
-        .limit(100)
-        .populate('candidateId', 'name email')
-        .lean()
-    : [];
+  if (exams.length === 0) {
+    return res.json({ sessions: [], pagination: { page: 1, limit: 50, total: 0, totalPages: 1 } });
+  }
+
+  const sessFilter = { examId: { $in: exams.map((e) => e._id) } };
+  if (req.query.status) sessFilter.status = req.query.status;
+  if (req.query.search) {
+    const q = String(req.query.search).trim().slice(0, 80);
+    if (q) {
+      const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const matchedUsers = await User.find({ $or: [{ email: rx }, { name: rx }] }).select('_id').limit(100).lean();
+      sessFilter.candidateId = { $in: matchedUsers.map((u) => u._id) };
+    }
+  }
+
+  const page = Math.max(1, parseInt(req.query.page || '1', 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit || '50', 10) || 50));
+  const skip = (page - 1) * limit;
+
+  const [sessions, total] = await Promise.all([
+    ExamSession.find(sessFilter).sort({ startedAt: -1 }).skip(skip).limit(limit).populate('candidateId', 'name email').lean(),
+    ExamSession.countDocuments(sessFilter),
+  ]);
   res.json({
     sessions: sessions.map((s) => ({
       id: s._id,
@@ -181,10 +239,13 @@ exports.sessions = asyncHandler(async (req, res) => {
       endsAt: s.endsAt,
       submittedAt: s.submittedAt,
       lastActivityAt: s.lastActivityAt,
+      agentStatus: s.agentStatus || 'not_connected',
+      agentLastSeenAt: s.agentLastSeenAt || null,
       riskScore: s.riskScore,
       peakRiskScore: s.peakRiskScore || s.riskScore || 0,
       alertsCount: s.alertsCount,
     })),
+    pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
   });
 });
 
@@ -217,7 +278,7 @@ exports.stream = (req, res) => {
   });
 
   const keepAlive = setInterval(() => {
-    res.write(': ping\n\n');
+    res.write(`event: heartbeat\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`);
   }, 25000);
 
   req.on('close', () => {

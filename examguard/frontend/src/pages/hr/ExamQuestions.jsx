@@ -5,7 +5,7 @@ import http, { apiError } from "@/utils/api";
 import { PageHead, StatusPill, Empty } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
@@ -16,10 +16,10 @@ const LANGS = [
   { id: "python", label: "Python" },
 ];
 
-function QuestionForm({ examId, type, question, onDone }) {
+function QuestionForm({ examId, type, question, defaultNegative = 0, sections = [], onDone }) {
   const [f, setF] = useState(
     question || {
-      text: "", marks: 5, negativeMarks: 0, options: ["", "", "", ""], correctIndex: 0,
+      text: "", marks: 5, negativeMarks: type === "mcq" || type === "aptitude" ? defaultNegative : 0, section: 0, options: ["", "", "", ""], correctIndex: 0,
       problem: { statement: "", inputFormat: "", outputFormat: "", constraints: "", examples: [{ input: "", output: "" }], languages: ["javascript"], timeLimitSeconds: 5 },
       testCases: [{ input: "", output: "" }], modelAnswer: "",
     }
@@ -51,6 +51,16 @@ function QuestionForm({ examId, type, question, onDone }) {
         <Label>Question text *</Label>
         <textarea data-testid="question-text-input" rows={3} className={`${inputCls} mt-1.5`} value={f.text} onChange={(e) => set("text", e.target.value)} />
       </div>
+      {sections.length > 0 && (
+        <div>
+          <Label>Section</Label>
+          <select className={`${inputCls} mt-1.5`} value={f.section ?? 0} onChange={(e) => set("section", Number(e.target.value))}>
+            {sections.map((s, idx) => (
+              <option key={idx} value={idx}>{s.name}{s.timeLimitMinutes ? ` (${s.timeLimitMinutes} min)` : ""}</option>
+            ))}
+          </select>
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-3">
         <div>
           <Label>Marks *</Label>
@@ -84,7 +94,7 @@ function QuestionForm({ examId, type, question, onDone }) {
             <Label>Problem statement *</Label>
             <textarea data-testid="problem-statement-input" rows={4} className={`${inputCls} mt-1.5`} value={f.problem?.statement || ""} onChange={(e) => setP("statement", e.target.value)} />
           </div>
-          <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-2 gap-3">
             <div><Label>Input format</Label><input data-testid="problem-input-format" className={`${inputCls} mt-1.5`} value={f.problem?.inputFormat || ""} onChange={(e) => setP("inputFormat", e.target.value)} /></div>
             <div><Label>Output format</Label><input data-testid="problem-output-format" className={`${inputCls} mt-1.5`} value={f.problem?.outputFormat || ""} onChange={(e) => setP("outputFormat", e.target.value)} /></div>
           </div>
@@ -154,8 +164,6 @@ export default function ExamQuestions() {
 
   if (!exam) return <p className="py-16 text-center text-sm text-muted-foreground" data-testid="questions-loading">Loading examination…</p>;
 
-  const canEdit = exam.status === "draft" || questions.every(() => true);
-  const editable = exam.status !== "closed";
   const locked = exam.status === "published";
 
   const publish = async () => {
@@ -273,7 +281,16 @@ export default function ExamQuestions() {
           <DialogHeader>
             <DialogTitle data-testid="question-dialog-title">{editing?.question ? "Edit" : "Add"} {editing?.type} question</DialogTitle>
           </DialogHeader>
-          {editing && <QuestionForm examId={examId} type={editing.type} question={editing.question} onDone={(saved) => { setDialogOpen(false); if (saved) load(); }} />}
+          {editing && (
+            <QuestionForm
+              examId={examId}
+              type={editing.type}
+              question={editing.question}
+              defaultNegative={exam.negativeMarking?.enabled ? exam.negativeMarking.defaultNegative : 0}
+              sections={exam.sections || []}
+              onDone={(saved) => { setDialogOpen(false); if (saved) load(); }}
+            />
+          )}
         </DialogContent>
       </Dialog>
     </div>

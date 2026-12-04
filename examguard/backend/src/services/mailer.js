@@ -56,12 +56,17 @@ async function sendEmail({ to, subject, html }) {
   assertSafeEmail(subject, html);
 
   // Brevo HTTPS API (works on Render free tier where SMTP ports are blocked)
-  if (env.emailProvider === 'brevo' || process.env.BREVO_API_KEY) {
+  if (env.emailProvider === 'brevo') {
     try {
-      const apiKey = process.env.BREVO_API_KEY;
+      const apiKey = env.brevoApiKey;
       if (!apiKey) {
         console.warn('[email] EMAIL_PROVIDER=brevo but BREVO_API_KEY is missing');
         return { ok: false, reason: 'missing_brevo_key' };
+      }
+      const senderEmail = env.fromEmail || env.smtpUser;
+      if (!senderEmail) {
+        console.warn('[email] EMAIL_PROVIDER=brevo requires FROM_EMAIL');
+        return { ok: false, reason: 'missing_from_email' };
       }
       const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
         method: 'POST',
@@ -72,7 +77,7 @@ async function sendEmail({ to, subject, html }) {
         body: JSON.stringify({
           sender: {
             name: env.emailFromName || 'ExamGuard',
-            email: env.fromEmail || 'mani.s.madineni@gmail.com',
+            email: senderEmail,
           },
           to: [{ email: to }],
           subject,

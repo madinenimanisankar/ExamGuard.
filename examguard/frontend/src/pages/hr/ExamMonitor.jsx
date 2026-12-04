@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import { toast } from "sonner";
-import http, { apiError, BACKEND_URL, invalidateCache } from "@/utils/api";
-import { PageHead, StatusPill, RiskBadge, Empty } from "@/components/bits";
+import http, { apiError, SSE_URL, invalidateCache } from "@/utils/api";
+import { useDebouncedValue } from "@/hooks/use-debounce";
+import { PageHead, StatusPill, RiskBadge, Empty, PaginationBar } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -34,6 +35,11 @@ function riskLevelFor(score, th) {
 export default function ExamMonitor() {
   const { examId } = useParams();
   const [sessions, setSessions] = useState([]);
+  const [pagination, setPagination] = useState({ page: 1, limit: 25, total: 0, totalPages: 1 });
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 300);
   const [exam, setExam] = useState(null);
   const [settings, setSettings] = useState(null);
   const [sim, setSim] = useState({ sessionId: "", type: "prohibited_app", processName: "AnyDesk.exe" });
@@ -45,10 +51,16 @@ export default function ExamMonitor() {
   const [timelineLoading, setTimelineLoading] = useState(false);
 
   const loadSessions = useCallback(() => {
-    http.get(`/security/sessions?examId=${examId}`)
-      .then(({ data }) => setSessions(data.sessions))
+    const params = new URLSearchParams({ examId, page: String(page), limit: "25" });
+    if (debouncedSearch) params.set("search", debouncedSearch);
+    if (statusFilter) params.set("status", statusFilter);
+    http.get(`/security/sessions?${params.toString()}`)
+      .then(({ data }) => {
+        setSessions(data.sessions);
+        if (data.pagination) setPagination(data.pagination);
+      })
       .catch((e) => toast.error(apiError(e)));
-  }, [examId]);
+  }, [examId, page, debouncedSearch, statusFilter]);
 
   const load = useCallback(() => {
     http.get(`/exams/${examId}`).then(({ data }) => {
@@ -70,39 +82,67 @@ export default function ExamMonitor() {
     return () => clearInterval(fallback);
   }, [load, loadSessions]);
 
-  // Real-time SSE updates (< 10ms latency) instead of 15s polling
+  // Real-time SSE updates (< 10ms latency) via direct SSE_URL with reconnect backoff
   useEffect(() => {
-    const es = new EventSource(`${BACKEND_URL}/api/security/stream?examId=${encodeURIComponent(examId)}`, { withCredentials: true });
-    es.addEventListener("connected", () => setLiveConnected(true));
-    es.onerror = () => setLiveConnected(false);
+    let es = null;
+    let closed = false;
+    let retryTimer = null;
+    let backoffMs = 1000;
 
-    const onRisk = (ev) => {
-      try {
-        const d = JSON.parse(ev.data);
-        setSessions((prev) => {
-          const exists = prev.some((s) => (s.id || s._id) === d.sessionId);
-          if (!exists) {
-            loadSessions();
-            return prev;
+    const connect = () => {
+      if (closed) return;
+      es = new EventSource(`${SSE_URL}/api/security/stream?examId=${encodeURIComponent(examId)}`, { withCredentials: true });
+      es.addEventListener("connected", () => {
+        backoffMs = 1000;
+        setLiveConnected(true);
+      });
+      es.addEventListener("heartbeat", () => setLiveConnected(true));
+      es.onerror = () => {
+        setLiveConnected(false);
+        es.close();
+        if (!closed) {
+          retryTimer = setTimeout(connect, backoffMs);
+          backoffMs = Math.min(backoffMs * 2, 15000);
+        }
+      };
+
+      const onRisk = (ev) => {
+        try {
+          const d = JSON.parse(ev.data);
+          setSessions((prev) => {
+            const exists = prev.some((s) => (s.id || s._id) === d.sessionId);
+            if (!exists) {
+              loadSessions();
+              return prev;
+            }
+            return prev.map((s) =>
+              (s.id || s._id) === d.sessionId
+                ? { ...s, riskScore: d.riskScore, peakRiskScore: d.peakRiskScore ?? s.peakRiskScore, alertsCount: d.alertsCount ?? s.alertsCount, lastActivityAt: d.lastActivityAt }
+                : s
+            );
+          });
+        } catch { /* ignore */ }
+      };
+      const onHeartbeat = (ev) => {
+        setLiveConnected(true);
+        try {
+          const d = JSON.parse(ev.data);
+          if (d.sessionId) {
+            setSessions((prev) => prev.map((s) => ((s.id || s._id) === d.sessionId ? { ...s, lastActivityAt: d.lastActivityAt } : s)));
           }
-          return prev.map((s) =>
-            (s.id || s._id) === d.sessionId
-              ? { ...s, riskScore: d.riskScore, peakRiskScore: d.peakRiskScore ?? s.peakRiskScore, alertsCount: d.alertsCount ?? s.alertsCount, lastActivityAt: d.lastActivityAt }
-              : s
-          );
-        });
-      } catch { /* ignore */ }
+        } catch { /* ignore */ }
+      };
+      es.addEventListener("session_update", onRisk);
+      es.addEventListener("alert_update", onRisk);
+      es.addEventListener("heartbeat", onHeartbeat);
     };
-    const onHeartbeat = (ev) => {
-      try {
-        const d = JSON.parse(ev.data);
-        setSessions((prev) => prev.map((s) => ((s.id || s._id) === d.sessionId ? { ...s, lastActivityAt: d.lastActivityAt } : s)));
-      } catch { /* ignore */ }
+
+    connect();
+    return () => {
+      closed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (es) es.close();
     };
-    es.addEventListener("session_update", onRisk);
-    es.addEventListener("alert_update", onRisk);
-    es.addEventListener("heartbeat", onHeartbeat);
-    return () => es.close();
   }, [examId, loadSessions]);
 
   const openTimeline = async (s) => {
@@ -175,47 +215,74 @@ export default function ExamMonitor() {
         }
       />
 
+      <div className="mb-4 flex flex-wrap gap-3">
+        <input
+          type="search"
+          placeholder="Search candidate name or email…"
+          value={search}
+          onChange={(e) => { setSearch(e.target.value); setPage(1); }}
+          className="w-full max-w-xs rounded-lg border bg-card px-3 py-2 text-sm outline-none focus:ring-2 ring-primary"
+          data-testid="monitor-search-input"
+        />
+        <select
+          value={statusFilter}
+          onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
+          className="rounded-lg border bg-card px-3 py-2 text-sm"
+          data-testid="monitor-status-filter"
+        >
+          <option value="">All statuses</option>
+          <option value="active">Active</option>
+          <option value="submitted">Submitted</option>
+          <option value="expired">Expired</option>
+        </select>
+      </div>
+
       {sessions.length === 0 ? (
         <Empty icon={SlidersHorizontal} title="No exam sessions yet" hint="When candidates start this examination, live sessions appear here." />
       ) : (
-        <div className="rounded-xl border bg-card" data-testid="sessions-table-card">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Candidate</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Started</TableHead>
-                <TableHead>Server deadline</TableHead>
-                <TableHead>Risk (active / peak)</TableHead>
-                <TableHead>Alerts</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {sessions.map((s) => {
-                const sid = s.id || s._id;
-                const level = riskLevelFor(s.riskScore, exam.monitoring?.thresholds);
-                return (
-                  <TableRow key={sid} data-testid={`session-row-${sid}`} className="cursor-pointer hover:bg-muted/50" onClick={() => openTimeline(s)}>
-                    <TableCell>
-                      <p className="font-medium">{s.candidate?.name}</p>
-                      <p className="text-xs text-muted-foreground">{s.candidate?.email}</p>
-                    </TableCell>
-                    <TableCell><StatusPill status={s.status} /></TableCell>
-                    <TableCell className="text-xs">{new Date(s.startedAt).toLocaleTimeString()}</TableCell>
-                    <TableCell className="text-xs">{new Date(s.endsAt).toLocaleTimeString()}</TableCell>
-                    <TableCell>
-                      <div className="flex items-center gap-2">
-                        <RiskBadge level={level} score={s.riskScore} />
-                        {s.peakRiskScore > s.riskScore && <span className="text-[11px] text-muted-foreground">peak {s.peakRiskScore}</span>}
-                      </div>
-                    </TableCell>
-                    <TableCell>{s.alertsCount}</TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </div>
+        <>
+          <div className="rounded-xl border bg-card" data-testid="sessions-table-card">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Candidate</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Desktop Agent</TableHead>
+                  <TableHead>Started</TableHead>
+                  <TableHead>Server deadline</TableHead>
+                  <TableHead>Risk (active / peak)</TableHead>
+                  <TableHead>Alerts</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {sessions.map((s) => {
+                  const sid = s.id || s._id;
+                  const level = riskLevelFor(s.riskScore, exam.monitoring?.thresholds);
+                  return (
+                    <TableRow key={sid} data-testid={`session-row-${sid}`} className="cursor-pointer hover:bg-muted/50" onClick={() => openTimeline(s)}>
+                      <TableCell>
+                        <p className="font-medium">{s.candidate?.name}</p>
+                        <p className="text-xs text-muted-foreground">{s.candidate?.email}</p>
+                      </TableCell>
+                      <TableCell><StatusPill status={s.status} /></TableCell>
+                      <TableCell><StatusPill status={s.agentStatus || "not_connected"} /></TableCell>
+                      <TableCell className="text-xs">{new Date(s.startedAt).toLocaleTimeString()}</TableCell>
+                      <TableCell className="text-xs">{new Date(s.endsAt).toLocaleTimeString()}</TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-2">
+                          <RiskBadge level={level} score={s.riskScore} />
+                          {s.peakRiskScore > s.riskScore && <span className="text-[11px] text-muted-foreground">peak {s.peakRiskScore}</span>}
+                        </div>
+                      </TableCell>
+                      <TableCell>{s.alertsCount}</TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </div>
+          <PaginationBar page={pagination.page} totalPages={pagination.totalPages} total={pagination.total} onPageChange={setPage} />
+        </>
       )}
 
       <div className="mt-8 grid gap-6 lg:grid-cols-2">
@@ -314,7 +381,9 @@ export default function ExamMonitor() {
                 <div key={ev._id} className="flex items-center justify-between rounded-lg border px-3 py-2 text-xs">
                   <div>
                     <span className="font-semibold capitalize">{String(ev.type).replace(/_/g, " ")}</span>
-                    <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-[10px] uppercase">{ev.source}</span>
+                    <span className={`ml-2 rounded px-1.5 py-0.5 text-[10px] font-semibold ${ev.source === "simulation" ? "bg-amber-100 text-amber-800" : ev.source === "agent" ? "bg-violet-100 text-violet-700" : "bg-emerald-100 text-emerald-800"}`}>
+                      {ev.source === "simulation" ? "Simulated Demo" : ev.source === "agent" ? "Companion Agent" : "Browser signal"}
+                    </span>
                     {ev.meta?.processName && <span className="ml-2 text-muted-foreground">({ev.meta.processName})</span>}
                     {ev.meta?.detail && <span className="ml-2 text-muted-foreground">({ev.meta.detail})</span>}
                   </div>

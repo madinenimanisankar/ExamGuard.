@@ -1,4 +1,4 @@
-const bcrypt = require('bcryptjs');
+const bcrypt = require('bcrypt');
 const Company = require('../models/Company');
 const Exam = require('../models/Exam');
 const Invitation = require('../models/Invitation');
@@ -25,27 +25,45 @@ async function companySummary(id) {
   return cache.set(key, summary, 15000);
 }
 
+const IP_EMAIL_LIMIT = 5;
+const ACCOUNT_EMAIL_LIMIT = 12;
+const LOCK_DURATION_MS = 15 * 60 * 1000;
+
 async function checkLock(req, email) {
-  const key = `${req.ip}:${email}`;
-  const rec = await LoginAttempt.findOne({ identifier: key }).select('lockedUntil count').lean();
-  if (rec?.lockedUntil && rec.lockedUntil > new Date()) {
-    throw new HttpError(429, 'Too many failed attempts. Please try again in a few minutes.');
+  const now = new Date();
+  const ipKey = `${req.ip}:${email}`;
+  const emailKey = `email:${email}`;
+  const recs = await LoginAttempt.find({ identifier: { $in: [ipKey, emailKey] } })
+    .select('identifier lockedUntil count')
+    .lean();
+  for (const rec of recs) {
+    if (rec?.lockedUntil && rec.lockedUntil > now) {
+      logAuditAsync(req, 'auth.login.locked', { meta: { scope: rec.identifier.startsWith('email:') ? 'account' : 'ip_account' } });
+      throw new HttpError(429, 'Too many failed attempts. Please try again in a few minutes.');
+    }
   }
-  return Boolean(rec);
+  return recs.length > 0;
+}
+
+async function bumpFailureCounter(key, threshold) {
+  const now = new Date();
+  const rec = await LoginAttempt.findOneAndUpdate(
+    { identifier: key },
+    { $inc: { count: 1 }, $set: { lastFailedAt: now } },
+    { upsert: true, new: true }
+  );
+  if (rec && rec.count >= threshold && (!rec.lockedUntil || rec.lockedUntil <= now)) {
+    rec.lockedUntil = new Date(now.getTime() + LOCK_DURATION_MS);
+    await rec.save();
+  }
 }
 
 async function registerFailedAttempt(req, email) {
-  const key = `${req.ip}:${email}`;
-  await LoginAttempt.findOneAndUpdate(
-    { identifier: key },
-    { $inc: { count: 1 }, $set: { lastFailedAt: new Date(), lockedUntil: null } },
-    { upsert: true }
-  );
-  const rec = await LoginAttempt.findOne({ identifier: key });
-  if (rec && rec.count >= 5) {
-    rec.lockedUntil = new Date(Date.now() + 15 * 60 * 1000);
-    await rec.save();
-  }
+  await Promise.all([
+    bumpFailureCounter(`${req.ip}:${email}`, IP_EMAIL_LIMIT),
+    bumpFailureCounter(`email:${email}`, ACCOUNT_EMAIL_LIMIT),
+  ]);
+  logAuditAsync(req, 'auth.login.failed', { meta: { reason: 'invalid_credentials' } });
 }
 
 exports.registerCompany = asyncHandler(async (req, res) => {
@@ -113,7 +131,7 @@ exports.resendVerification = asyncHandler(async (req, res) => {
   user.verificationExpires = new Date(Date.now() + 24 * 60 * 60 * 1000);
   await user.save();
   cache.del(`user:${user._id}`);
-  const sent = await mailer.sendVerificationEmail(user, rawToken);
+  const sent = await mailer.sendVerificationEmail(user, rawToken, baseUrl(req));
   res.json({ message: sent.ok ? 'Verification email sent' : 'Email sending unavailable — use the debug link', ...(sent.reason === 'console' ? { debugVerifyUrl: `${env.appBaseUrl}/verify-email?token=${rawToken}` } : {}) });
 });
 
@@ -188,8 +206,11 @@ exports.login = asyncHandler(async (req, res) => {
     await registerFailedAttempt(req, normalizedEmail);
     throw new HttpError(401, 'Invalid email or password');
   }
+  if (user.status === 'suspended' || user.status === 'disabled') {
+    throw new HttpError(403, `Your account is ${user.status}. Contact your platform administrator.`);
+  }
   if (hadFailedAttempt) {
-    LoginAttempt.deleteOne({ identifier: `${req.ip}:${normalizedEmail}` }).catch(() => {});
+    LoginAttempt.deleteMany({ identifier: { $in: [`${req.ip}:${normalizedEmail}`, `email:${normalizedEmail}`] } }).catch(() => {});
   }
   const { passwordHash: _ph, ...safeUser } = user;
   cache.set(`user:${user._id}`, safeUser, 10000);
@@ -208,8 +229,20 @@ exports.refresh = asyncHandler(async (req, res) => {
   } catch {
     throw new HttpError(401, 'Session expired. Please log in again.');
   }
-  const user = await User.findById(payload.sub);
+  const user = await User.findById(payload.sub)
+    .select('_id name email role companyId emailVerified tokenVersion status')
+    .lean();
   if (!user) throw new HttpError(401, 'Account no longer exists');
+  if (user.status === 'suspended' || user.status === 'disabled') {
+    clearAuthCookies(res);
+    throw new HttpError(403, `Your account is ${user.status}. Contact your platform administrator.`);
+  }
+  if ((payload.tv ?? 0) !== (user.tokenVersion ?? 0)) {
+    clearAuthCookies(res);
+    cache.del(`user:${user._id}`);
+    throw new HttpError(401, 'Session has been revoked. Please log in again.');
+  }
+  cache.set(`user:${user._id}`, user, 10000);
   setAuthCookies(res, user);
   res.json({ user: publicUser(user), company: await companySummary(user.companyId) });
 });
@@ -225,6 +258,14 @@ exports.logout = asyncHandler(async (req, res) => {
   clearAuthCookies(res);
   logAuditAsync(req, 'auth.logout', {});
   res.json({ message: 'Logged out' });
+});
+
+exports.logoutAll = asyncHandler(async (req, res) => {
+  await User.updateOne({ _id: req.user._id }, { $inc: { tokenVersion: 1 } });
+  cache.del(`user:${req.user._id}`);
+  clearAuthCookies(res);
+  logAuditAsync(req, 'auth.logout_all', { targetType: 'user', targetId: req.user._id });
+  res.json({ message: 'Logged out from all sessions' });
 });
 
 exports.me = asyncHandler(async (req, res) => {
@@ -259,7 +300,9 @@ exports.resetPassword = asyncHandler(async (req, res) => {
   user.passwordHash = await bcrypt.hash(password, 10);
   user.resetTokenHash = null;
   user.resetExpires = null;
+  user.tokenVersion = (user.tokenVersion || 0) + 1;
   await user.save();
+  cache.del(`user:${user._id}`);
   await logAudit(req, 'auth.password.reset', { targetType: 'user', targetId: user._id });
   res.json({ message: 'Password updated. You can log in now.' });
 });

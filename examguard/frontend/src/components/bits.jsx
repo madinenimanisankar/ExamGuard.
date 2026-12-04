@@ -42,6 +42,10 @@ const PILL_TONES = {
   clear: "bg-emerald-50 text-emerald-700 border-emerald-200",
   review_pending: "bg-amber-50 text-amber-700 border-amber-200",
   pending_review: "bg-amber-50 text-amber-700 border-amber-200",
+  not_connected: "bg-slate-100 text-slate-600 border-slate-200",
+  stale: "bg-red-50 text-red-700 border-red-200",
+  suspended: "bg-amber-50 text-amber-800 border-amber-300",
+  disabled: "bg-red-50 text-red-700 border-red-300",
 };
 
 export function StatusPill({ status, className = "" }) {
@@ -93,5 +97,32 @@ export function LinkButton({ to, children, variant = "primary", testid, classNam
     <Link to={to} data-testid={testid} className={`${base} ${styles} ${className}`}>
       {children}
     </Link>
+  );
+}
+
+export function PaginationBar({ page = 1, totalPages = 1, total = 0, onPageChange }) {
+  if (totalPages <= 1 && total <= 25) return null;
+  return (
+    <div className="mt-4 flex items-center justify-between text-xs text-muted-foreground" data-testid="pagination-bar">
+      <span>Page {page} of {totalPages} · {total} total</span>
+      <div className="flex gap-2">
+        <button
+          type="button"
+          disabled={page <= 1}
+          onClick={() => onPageChange(page - 1)}
+          className="rounded-lg border bg-card px-3 py-1.5 font-medium text-foreground hover:bg-accent disabled:opacity-40"
+        >
+          Previous
+        </button>
+        <button
+          type="button"
+          disabled={page >= totalPages}
+          onClick={() => onPageChange(page + 1)}
+          className="rounded-lg border bg-card px-3 py-1.5 font-medium text-foreground hover:bg-accent disabled:opacity-40"
+        >
+          Next
+        </button>
+      </div>
+    </div>
   );
 }

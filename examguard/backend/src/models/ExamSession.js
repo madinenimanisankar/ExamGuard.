@@ -11,6 +11,12 @@ const sessionSchema = new Schema(
     status: { type: String, enum: ['active', 'submitted', 'expired'], default: 'active' },
     submittedAt: { type: Date, default: null },
     lastActivityAt: { type: Date, default: null },
+    clientLockId: { type: String, default: null },
+    agentStatus: { type: String, enum: ['not_connected', 'active', 'stale'], default: 'not_connected' },
+    agentLastSeenAt: { type: Date, default: null },
+    agentHostInfo: { type: Schema.Types.Mixed, default: null },
+    currentSection: { type: Number, default: 0 },
+    sectionStartedAt: { type: Map, of: Date, default: () => ({}) },
     riskScore: { type: Number, default: 0 },
     peakRiskScore: { type: Number, default: 0 },
     alertsCount: { type: Number, default: 0 },
@@ -21,6 +27,7 @@ const sessionSchema = new Schema(
 sessionSchema.index({ examId: 1, candidateId: 1 }, { unique: true });
 sessionSchema.index({ candidateId: 1 });
 sessionSchema.index({ examId: 1, status: 1 });
+sessionSchema.index({ status: 1, endsAt: 1 });
 sessionSchema.index({ startedAt: -1 });
 
 module.exports = mongoose.model('ExamSession', sessionSchema);
