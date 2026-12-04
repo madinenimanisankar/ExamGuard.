@@ -134,12 +134,108 @@ function buildDockerArgs({ containerName, dir, ext, language }) {
   ];
 }
 
-function sourceFileFor(language) {
+function extractJavaClassName(code) {
+  const m = String(code || '').match(/\bpublic\s+class\s+([A-Za-z_$][\w$]*)/);
+  return m ? m[1] : 'Main';
+}
+
+function sourceFileFor(language, code = '') {
   if (language === 'python') return { filename: 'solution.py', ext: 'py' };
   if (language === 'c') return { filename: 'solution.c', ext: 'c' };
   if (language === 'cpp') return { filename: 'solution.cpp', ext: 'cpp' };
-  if (language === 'java') return { filename: 'Main.java', ext: 'java' };
+  if (language === 'java') {
+    const className = extractJavaClassName(code);
+    return { filename: `${className}.java`, ext: 'java', className };
+  }
   return { filename: 'solution.js', ext: 'js' };
+}
+
+function buildDockerCompileArgs({ containerName, dir, language, filename }) {
+  let compileCmd;
+  if (language === 'c') compileCmd = `gcc /work/${filename} -O2 -o /work/sol`;
+  else if (language === 'cpp') compileCmd = `g++ /work/${filename} -O2 -std=c++17 -o /work/sol`;
+  else compileCmd = `javac -d /work /work/${filename}`;
+  return [
+    'run', '--rm', '--name', containerName,
+    '--network=none', '--cap-drop=ALL', '--security-opt=no-new-privileges:true',
+    '--pids-limit=32', '--memory=256m', '--memory-swap=256m', '--cpus=1',
+    '--user=65534:65534', '-v', `${dir}:/work:rw`, '--workdir', '/work',
+    SANDBOX_IMAGE, 'sh', '-c', compileCmd,
+  ];
+}
+
+function buildDockerCompiledRunArgs({ containerName, dir, language, javaClass = 'Main' }) {
+  const runtimeCmd = language === 'java'
+    ? ['java', '-Xmx96m', '-cp', '/work', javaClass]
+    : ['/work/sol'];
+  return [
+    'run', '--rm', '-i', '--name', containerName,
+    '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges:true',
+    '--pids-limit=32', '--memory=128m', '--memory-swap=128m', '--cpus=0.5',
+    '--user=65534:65534', '--tmpfs', '/tmp:rw,noexec,nosuid,size=32m',
+    '-e', 'HOME=/tmp', '-v', `${dir}:/work:ro`, '--workdir', '/work',
+    SANDBOX_IMAGE, ...runtimeCmd,
+  ];
+}
+
+function compileOnceInContainer({ language, code }) {
+  return new Promise((resolve) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'examguard-sbx-cmp-'));
+    const { filename, className } = sourceFileFor(language, code);
+    fs.writeFileSync(path.join(dir, filename), code, { mode: 0o644 });
+    // Ensure nobody (65534) inside container can write compiled artifact into dir
+    try { fs.chmodSync(dir, 0o777); } catch { /* ignore on win32 */ }
+    const containerName = `eg-cmp-${crypto.randomBytes(6).toString('hex')}`;
+    const args = buildDockerCompileArgs({ containerName, dir, language, filename });
+    execFile('docker', args, { timeout: 12000 }, (err, _out, stderr) => {
+      if (err) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        const msg = String(stderr || err.message || 'Compilation failed').trim().slice(0, 500);
+        if (err.code === 'ENOENT' || /Cannot connect|daemon/i.test(msg)) {
+          resolve({ dir: null, sandboxError: true, error: `Sandbox execution failed: ${msg}` });
+        } else {
+          resolve({ dir: null, compileError: msg });
+        }
+        return;
+      }
+      resolve({ dir, className: className || 'Main' });
+    });
+  });
+}
+
+function runCompiledCaseInContainer({ dir, language, className, stdin, timeoutMs }) {
+  return new Promise((resolve) => {
+    const containerName = `eg-run-${crypto.randomBytes(6).toString('hex')}`;
+    const args = buildDockerCompiledRunArgs({ containerName, dir, language, javaClass: className });
+    let settled = false;
+    let timedOut = false;
+    const finish = (r) => {
+      if (settled) return;
+      settled = true;
+      resolve(r);
+    };
+    const child = spawn('docker', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      timedOut = true;
+      execFile('docker', ['rm', '-f', containerName], { timeout: 3000 }, () => {});
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }, timeoutMs);
+    child.stdout.on('data', (d) => { if (stdout.length < 200000) stdout += d; });
+    child.stderr.on('data', (d) => { if (stderr.length < 100000) stderr += d; });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      finish({ stdout: '', stderr: '', timedOut: false, sandboxError: true, error: `Sandbox execution failed: ${e.message}` });
+    });
+    child.on('close', (exitCode) => {
+      clearTimeout(timer);
+      finish({ stdout, stderr, timedOut, exitCode });
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.write(stdin == null ? '' : String(stdin));
+    child.stdin.end();
+  });
 }
 
 function runOnceInContainer({ language, code, stdin, timeoutMs }) {
@@ -318,7 +414,7 @@ function runOncePythonIsolated({ code, stdin, timeoutMs }) {
 function runCompiledSuiteLocal({ language, code, testCases, timeoutMs }) {
   return new Promise((resolve) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'examguard-cmp-'));
-    const { filename } = sourceFileFor(language);
+    const { filename, className } = sourceFileFor(language, code);
     const srcFile = path.join(dir, filename);
     fs.writeFileSync(srcFile, code, { mode: 0o444 });
 
@@ -354,7 +450,7 @@ function runCompiledSuiteLocal({ language, code, testCases, timeoutMs }) {
           let settled = false;
           let timedOut = false;
           const cmd = language === 'java' ? 'java' : outBin;
-          const cmdArgs = language === 'java' ? ['-Xmx96m', '-cp', dir, 'Main'] : [];
+          const cmdArgs = language === 'java' ? ['-Xmx96m', '-cp', dir, className || 'Main'] : [];
           const child = spawn(cmd, cmdArgs, { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'], env: {} });
           let stdout = '';
           let stderr = '';
@@ -432,6 +528,45 @@ async function runCode({ language, code, testCases, timeLimitSeconds }) {
   try {
     const timeoutMs = Math.min(Math.max(Number(timeLimitSeconds) || 5, 1), 15) * 1000;
     const bounded = (testCases || []).slice(0, MAX_TEST_CASES);
+
+    if (useDocker && ['c', 'cpp', 'java'].includes(language)) {
+      const cmp = await compileOnceInContainer({ language, code });
+      if (cmp.sandboxError) {
+        return { passed: 0, total: bounded.length, results: [], sandboxUnavailable: true, error: cmp.error };
+      }
+      if (cmp.compileError) {
+        return { passed: 0, total: bounded.length, results: [], sandboxUnavailable: false, error: `Compile error: ${cmp.compileError}` };
+      }
+      try {
+        const results = [];
+        for (let idx = 0; idx < bounded.length; idx += 1) {
+          const tc = bounded[idx];
+          const r = await runCompiledCaseInContainer({
+            dir: cmp.dir,
+            language,
+            className: cmp.className,
+            stdin: tc.input,
+            timeoutMs,
+          });
+          if (r.sandboxError) {
+            return { passed: 0, total: bounded.length, results: [], sandboxUnavailable: true, error: r.error };
+          }
+          const expected = normalizeOut(tc.output);
+          const actual = normalizeOut(r.stdout);
+          results.push({
+            index: idx + 1,
+            passed: !r.timedOut && r.exitCode === 0 && actual === expected,
+            timedOut: r.timedOut,
+            actual: actual.slice(0, 500),
+            expected: expected.slice(0, 500),
+            stderr: String(r.stderr || '').trim().slice(0, 500),
+          });
+        }
+        return { passed: results.filter((r) => r.passed).length, total: results.length, results, error: null, sandboxUnavailable: false };
+      } finally {
+        try { fs.rmSync(cmp.dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    }
 
     if (!useDocker && ['c', 'cpp', 'java'].includes(language)) {
       const cmpOut = await runCompiledSuiteLocal({ language, code, testCases: bounded, timeoutMs });
@@ -546,6 +681,9 @@ module.exports = {
   MAX_STDIN_BYTES,
   MAX_TEST_CASES,
   buildDockerArgs,
+  buildDockerCompileArgs,
+  buildDockerCompiledRunArgs,
+  extractJavaClassName,
   validateExecutionInputs,
   checkSandboxAvailability,
   resetSandboxCache,

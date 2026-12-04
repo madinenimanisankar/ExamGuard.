@@ -18,6 +18,7 @@ const AuditLog = require('../src/models/AuditLog');
 const examController = require('../src/controllers/examController');
 const resultController = require('../src/controllers/resultController');
 const securityEngine = require('../src/services/securityEngine');
+const securityBus = require('../src/services/securityBus');
 const mediaStorage = require('../src/services/mediaStorage');
 const { signAccessToken } = require('../src/middleware/auth');
 const cache = require('../src/utils/cache');
@@ -438,5 +439,108 @@ describe('Phase 2–8 Comprehensive Verification (ExamConfig, Auth Lockout, Admi
     expect(res.riskScore).toBe(50);
     expect(res.level).toBe('medium');
     expect(res.alert).toBeTruthy();
+  });
+
+  test('supports private S3 presigned GET URLs, customInput coding runs, and live HR warn/terminate intervention', async () => {
+    const prevS3 = { ...process.env };
+    process.env.MEDIA_STORAGE_PROVIDER = 's3';
+    process.env.S3_BUCKET = 'examguard-private';
+    process.env.S3_REGION = 'us-east-1';
+    process.env.S3_ACCESS_KEY_ID = 'AKIAEXAMGUARDTEST';
+    process.env.S3_SECRET_ACCESS_KEY = 'secret-examguard-signing-key-test';
+    const signedGet = mediaStorage.createPresignedGetUrl({ keyOrUrl: 'examguard-media/e1/s1/snap.jpg', expiresSec: 600 });
+    expect(signedGet).toContain('X-Amz-Algorithm=AWS4-HMAC-SHA256');
+    expect(signedGet).toContain('X-Amz-Expires=600');
+    expect(signedGet).toContain('examguard-private/examguard-media/e1/s1/snap.jpg');
+    Object.assign(process.env, prevS3);
+    if (!prevS3.MEDIA_STORAGE_PROVIDER) delete process.env.MEDIA_STORAGE_PROVIDER;
+
+    // Custom stdin run-code without relying on question examples
+    const candId = '507f1f77bcf86cd799439041';
+    const candToken = signAccessToken({ _id: candId, role: 'candidate', tokenVersion: 0 });
+    const hrId = '507f1f77bcf86cd799439042';
+    const companyId = '507f1f77bcf86cd799439043';
+    const hrToken = signAccessToken({ _id: hrId, role: 'hr', companyId, tokenVersion: 0 });
+
+    jest.spyOn(User, 'findById').mockImplementation((id) => ({
+      select: () => ({
+        lean: async () => (String(id) === hrId
+          ? { _id: hrId, email: 'hr@co.test', name: 'HR Lead', role: 'hr', companyId, status: 'active', tokenVersion: 0 }
+          : { _id: candId, email: 'cand@co.test', role: 'candidate', status: 'active', tokenVersion: 0 }),
+      }),
+    }));
+
+    const sessionDoc = {
+      _id: '507f1f77bcf86cd799439044',
+      examId: '507f1f77bcf86cd799439045',
+      candidateId: candId,
+      status: 'active',
+      endsAt: new Date(Date.now() + 600000),
+      riskScore: 40,
+      peakRiskScore: 40,
+      alertsCount: 1,
+      save: jest.fn().mockResolvedValue(true),
+    };
+    jest.spyOn(ExamSession, 'findById').mockImplementation(() => {
+      const p = Promise.resolve(sessionDoc);
+      p.select = () => ({ lean: async () => sessionDoc });
+      return p;
+    });
+    jest.spyOn(Question, 'findOne').mockReturnValue({
+      select: () => ({
+        lean: async () => ({
+          _id: 'qc-custom',
+          type: 'coding',
+          problem: { languages: ['javascript'], examples: [], timeLimitSeconds: 4 },
+        }),
+      }),
+    });
+
+    const customRes = await request(app)
+      .post('/api/attempts/session/507f1f77bcf86cd799439044/run-code')
+      .set('Authorization', `Bearer ${candToken}`)
+      .send({
+        questionId: 'qc-custom',
+        language: 'javascript',
+        customInput: '7 8',
+        code: "const fs = require('fs'); const [a,b]=fs.readFileSync(0,'utf8').trim().split(/\\s+/).map(Number); console.log(a*b);",
+      });
+    expect(customRes.status).toBe(200);
+    expect(customRes.body.customRun).toBe(true);
+    expect(customRes.body.results[0].actual).toBe('56');
+
+    // Live HR proctor warning & termination push events over session channel
+    const received = [];
+    const unsub = securityBus.subscribeSession(sessionDoc._id, (ev) => received.push(ev));
+
+    jest.spyOn(Exam, 'findOne').mockImplementation(() => ({
+      select: () => ({ lean: async () => ({ _id: sessionDoc.examId, companyId, title: 'Live Test' }) }),
+      lean: async () => ({ _id: sessionDoc.examId, companyId, title: 'Live Test', negativeMarking: { enabled: false } }),
+    }));
+    jest.spyOn(AuditLog, 'create').mockResolvedValue({});
+
+    const warnRes = await request(app)
+      .post(`/api/security/sessions/${sessionDoc._id}/warn`)
+      .set('Authorization', `Bearer ${hrToken}`)
+      .send({ message: 'Please face the webcam' });
+    expect(warnRes.status).toBe(200);
+    expect(received.some((e) => e.type === 'proctor_warning' && e.message === 'Please face the webcam')).toBe(true);
+
+    jest.spyOn(Question, 'find').mockReturnValue({
+      sort: () => ({ lean: async () => [{ _id: 'q1', type: 'mcq', marks: 5, correctIndex: 0 }] }),
+    });
+    jest.spyOn(Submission, 'find').mockResolvedValue([]);
+    jest.spyOn(Submission, 'findOneAndUpdate').mockResolvedValue({});
+
+    const termRes = await request(app)
+      .post(`/api/security/sessions/${sessionDoc._id}/terminate`)
+      .set('Authorization', `Bearer ${hrToken}`)
+      .send({ reason: 'Confirmed unauthorized second screen' });
+    unsub();
+
+    expect({ status: termRes.status, body: termRes.body }).toEqual({ status: 200, body: { ok: true, status: 'submitted', reason: 'Confirmed unauthorized second screen' } });
+    expect(sessionDoc.status).toBe('submitted');
+    expect(sessionDoc.terminatedByProctor).toBe(true);
+    expect(received.some((e) => e.type === 'session_terminated' && /unauthorized second screen/i.test(e.reason))).toBe(true);
   });
 });

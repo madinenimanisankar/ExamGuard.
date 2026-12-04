@@ -17,7 +17,7 @@ function isS3Enabled() {
   );
 }
 
-function createPresignedPutUrl({ key, contentType = 'application/octet-stream', expiresSec = 300 }) {
+function signS3Url({ method, key, expiresSec = 300 }) {
   if (!isS3Enabled()) return null;
 
   const bucket = process.env.S3_BUCKET;
@@ -46,7 +46,7 @@ function createPresignedPutUrl({ key, contentType = 'application/octet-stream', 
   params.sort();
   const canonicalQuery = params.toString();
   const canonicalHeaders = `host:${parsed.host}\n`;
-  const canonicalRequest = `PUT\n${canonicalUri}\n${canonicalQuery}\n${canonicalHeaders}\nhost\nUNSIGNED-PAYLOAD`;
+  const canonicalRequest = `${method}\n${canonicalUri}\n${canonicalQuery}\n${canonicalHeaders}\nhost\nUNSIGNED-PAYLOAD`;
 
   const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${credentialScope}\n${sha256Hex(canonicalRequest)}`;
   const kDate = hmac(`AWS4${secretAccessKey}`, dateStamp);
@@ -55,11 +55,39 @@ function createPresignedPutUrl({ key, contentType = 'application/octet-stream', 
   const kSigning = hmac(kService, 'aws4_request');
   const signature = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex');
 
-  const uploadUrl = `${parsed.origin}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+  const signedUrl = `${parsed.origin}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
   const publicBase = (process.env.S3_PUBLIC_BASE_URL || `${parsed.origin}${basePath}/${bucket}`).replace(/\/+$/, '');
   const objectUrl = `${publicBase}/${cleanKey}`;
 
-  return { uploadUrl, objectUrl, contentType };
+  return { signedUrl, objectUrl, key: cleanKey };
 }
 
-module.exports = { isS3Enabled, createPresignedPutUrl };
+function extractS3Key(keyOrUrl) {
+  const raw = String(keyOrUrl || '').trim();
+  if (!raw) return '';
+  if (!/^https?:\/\//i.test(raw)) return raw.replace(/^\/+/, '');
+  try {
+    const u = new URL(raw);
+    const bucket = String(process.env.S3_BUCKET || '').trim();
+    const parts = u.pathname.replace(/^\/+/, '').split('/');
+    if (bucket && parts[0] === bucket) return parts.slice(1).join('/');
+    return parts.join('/');
+  } catch {
+    return '';
+  }
+}
+
+function createPresignedPutUrl({ key, contentType = 'application/octet-stream', expiresSec = 300 }) {
+  const out = signS3Url({ method: 'PUT', key, expiresSec });
+  if (!out) return null;
+  return { uploadUrl: out.signedUrl, objectUrl: out.objectUrl, key: out.key, contentType };
+}
+
+function createPresignedGetUrl({ keyOrUrl, expiresSec = 900 }) {
+  const key = extractS3Key(keyOrUrl);
+  if (!key) return null;
+  const out = signS3Url({ method: 'GET', key, expiresSec });
+  return out ? out.signedUrl : null;
+}
+
+module.exports = { isS3Enabled, extractS3Key, createPresignedPutUrl, createPresignedGetUrl };

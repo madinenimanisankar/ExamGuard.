@@ -9,14 +9,27 @@ Lightweight OS-level proctoring companion service that runs locally on Windows, 
 
 ## Usage
 
+### Option A: One-Time Zero-Friction Windows Setup (Recommended)
+Run once as the signed-in Windows user (no Administrator prompt needed):
+
+```bash
+cd agent
+npm run setup:windows
+```
+Or double-click `setup-windows.cmd`. This registers:
+- **`examguard://` deep-link handler** so the candidate browser can click **Launch & Connect Agent** without opening any terminal.
+- **Silent per-user Windows Startup service** (`HKCU\...\Run\ExamGuardAgent`) listening idly on `http://127.0.0.1:47123` so future exams auto-pair transparently when the exam opens.
+
+Remove anytime via `npm run uninstall:windows`.
+
+### Option B: Manual Launch per Session
+
 ```bash
 cd agent
 npm start
 ```
 
-Or on Windows, double-click `start-agent.bat`.
-
-Then click **Connect Local Agent** inside the ExamGuard exam screen (or open `http://127.0.0.1:47123/` to paste a session pairing token manually when taking an HTTPS exam).
+Or on Windows, double-click `start-agent.bat`. Then click **Auto-Connect Local Agent** inside the ExamGuard exam screen (or open `http://127.0.0.1:47123/`).
 
 ## Standalone Installer / Binary Build (Optional)
 If an organization configures **Require Desktop Companion Agent** (`agentRequired: true`) and wants candidates to run a single binary without installing Node.js:

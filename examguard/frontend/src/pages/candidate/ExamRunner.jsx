@@ -7,11 +7,11 @@ import "prismjs/components/prism-clike";
 import "prismjs/components/prism-javascript";
 import "prismjs/components/prism-python";
 import "prismjs/themes/prism-tomorrow.css";
-import http, { apiError, BACKEND_URL } from "@/utils/api";
+import http, { apiError, BACKEND_URL, SSE_URL } from "@/utils/api";
 import MediaMonitor from "@/components/MediaMonitor";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
-import { ChevronLeft, ChevronRight, Loader2, Maximize2, WifiOff, ShieldAlert, Lock, ShieldCheck, Copy, PlugZap, RefreshCw, Play } from "lucide-react";
+import { ChevronLeft, ChevronRight, Loader2, Maximize2, WifiOff, ShieldAlert, Lock, ShieldCheck, Copy, PlugZap, RefreshCw, Play, ExternalLink, X } from "lucide-react";
 
 const CODE_TEMPLATES = {
   javascript: `const fs = require('fs');\nconst input = fs.readFileSync(0, 'utf8').trim();\n// Compute output and print with console.log\nconsole.log(input);\n`,
@@ -106,8 +106,13 @@ export default function ExamRunner() {
   const [agentError, setAgentError] = useState("");
   const [runningCode, setRunningCode] = useState(false);
   const [runResult, setRunResult] = useState({}); // keyed by questionId
+  const [customStdinOpen, setCustomStdinOpen] = useState(false);
+  const [customStdin, setCustomStdin] = useState({});
+  const [proctorWarning, setProctorWarning] = useState(null); // { message, issuedBy, issuedAt }
 
   const offsetRef = useRef(0);
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const dirtyRef = useRef(new Set());
   const inflightSavesRef = useRef(new Set());
   const answersRef = useRef({});
@@ -116,6 +121,7 @@ export default function ExamRunner() {
   const flushTimerRef = useRef(null);
   const autoSubmittedRef = useRef(false);
   const autoAdvancedSecRef = useRef(-1);
+  const autoPairTriedRef = useRef(false);
 
   const hasSectionTimers = useMemo(() => Boolean(exam?.sections?.some((s) => s.timeLimitMinutes > 0)), [exam]);
 
@@ -197,9 +203,9 @@ export default function ExamRunner() {
       setLoaded(true);
     }).catch((e) => {
       toast.error(apiError(e));
-      navigate("/candidate");
+      navigateRef.current("/candidate");
     });
-  }, [examId, clientLockId, clientHeaders, navigate]);
+  }, [examId, clientLockId, clientHeaders]);
 
   const submit = useCallback(async () => {
     if (!session || submitting) return;
@@ -288,10 +294,47 @@ export default function ExamRunner() {
 
   useEffect(() => {
     if (!session || !agentRequired) return undefined;
+    if (agentStatus !== "active" && agentToken && !autoPairTriedRef.current) {
+      autoPairTriedRef.current = true;
+      const apiBase = BACKEND_URL || window.location.origin;
+      fetch("http://127.0.0.1:47123/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: agentToken, apiUrl: apiBase }),
+      })
+        .then((r) => r.json().catch(() => ({})))
+        .then((json) => {
+          if (json?.ok) checkAgentStatus();
+        })
+        .catch(() => { /* silent probe when background agent is not yet started */ });
+    }
     const intervalMs = agentStatus === "active" ? 12000 : 2500;
     const t = setInterval(checkAgentStatus, intervalMs);
     return () => clearInterval(t);
-  }, [session, agentRequired, agentStatus, checkAgentStatus]);
+  }, [session, agentRequired, agentStatus, agentToken, checkAgentStatus]);
+
+  // Listen for live HR proctor warnings & session termination over SSE
+  useEffect(() => {
+    if (!session || typeof EventSource === "undefined") return undefined;
+    const es = new EventSource(`${SSE_URL}/api/attempts/session/${session.id}/stream`, { withCredentials: true });
+    es.addEventListener("proctor_warning", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        setProctorWarning({ message: d.message, issuedBy: d.issuedBy, issuedAt: d.issuedAt });
+        toast.warning(`Proctor notice: ${d.message}`);
+      } catch { /* ignore */ }
+    });
+    es.addEventListener("session_terminated", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        toast.error(`Session ended by proctor: ${d.reason || "Exam closed"}`);
+      } catch {
+        toast.error("Exam session was closed by a proctor");
+      }
+      navigate("/candidate/submitted", { state: { summary: { questions: questions.length, pendingReview: 0 }, examTitle: exam?.title } });
+    });
+    return () => es.close();
+  }, [session, navigate, questions.length, exam?.title]);
 
   // Stable monitoring, server-time countdowns, autosave, and multi-tab hooks
   useEffect(() => {
@@ -449,7 +492,7 @@ export default function ExamRunner() {
     setCurrent(idx);
   }, [flushDirty, hasSectionTimers, questions, currentSection]);
 
-  const runExampleTests = useCallback(async (question) => {
+  const runExampleTests = useCallback(async (question, { useCustomInput = false } = {}) => {
     if (!session || !question || runningCode) return;
     const ans = answersRef.current[question.id] || {};
     const code = ans.code || "";
@@ -461,13 +504,18 @@ export default function ExamRunner() {
     setRunningCode(true);
     try {
       await flushDirty();
+      const payload = { questionId: question.id, code, language };
+      if (useCustomInput) payload.customInput = String(customStdin[question.id] || "");
       const { data } = await http.post(
         `/attempts/session/${session.id}/run-code`,
-        { questionId: question.id, code, language },
+        payload,
         { headers: clientHeaders }
       );
       setRunResult((prev) => ({ ...prev, [question.id]: data }));
-      if (data.passed === data.total && data.total > 0) {
+      if (data.customRun) {
+        if (data.error) toast.error(data.error);
+        else toast.success("Custom input run finished");
+      } else if (data.passed === data.total && data.total > 0) {
         toast.success(`All ${data.total} example test(s) passed!`);
       } else if (data.error) {
         toast.error(data.error);
@@ -479,7 +527,7 @@ export default function ExamRunner() {
     } finally {
       setRunningCode(false);
     }
-  }, [session, runningCode, flushDirty, clientHeaders]);
+  }, [session, runningCode, flushDirty, clientHeaders, customStdin]);
 
   const q = questions[current];
   const answeredCount = useMemo(() => questions.filter((x) => {
@@ -556,8 +604,8 @@ export default function ExamRunner() {
             </div>
 
             <div className="mt-4 rounded-xl border bg-muted/40 p-3.5 text-xs text-muted-foreground space-y-1.5">
-              <p><strong>Step 1:</strong> Launch <code className="rounded bg-muted px-1 py-0.5">agent/start-agent.bat</code> (Windows) or run <code className="rounded bg-muted px-1 py-0.5">npm start</code> inside <code className="rounded bg-muted px-1 py-0.5">agent/</code>.</p>
-              <p><strong>Step 2:</strong> Click <strong>Auto-Connect Local Agent</strong> below, or pair manually via CLI / <code className="rounded bg-muted px-1 py-0.5">http://127.0.0.1:47123</code>.</p>
+              <p><strong>First time?</strong> Run <code className="rounded bg-muted px-1 py-0.5">agent/setup-windows.cmd</code> once so ExamGuard auto-connects silently on every future exam.</p>
+              <p><strong>Already set up?</strong> Click <strong>Launch &amp; Connect Agent</strong> below to wake and pair the background agent via <code className="rounded bg-muted px-1 py-0.5">examguard://</code>.</p>
             </div>
 
             {agentError && (
@@ -565,9 +613,19 @@ export default function ExamRunner() {
             )}
 
             <div className="mt-4 flex flex-wrap gap-2">
-              <Button onClick={pairLocalAgent} disabled={pairingBusy || !agentToken} className="flex-1 gap-2" data-testid="agent-auto-connect-button">
+              {agentToken && (
+                <a
+                  href={`examguard://pair?token=${encodeURIComponent(agentToken)}&api=${encodeURIComponent(BACKEND_URL || window.location.origin)}`}
+                  onClick={() => setTimeout(checkAgentStatus, 1800)}
+                  data-testid="agent-deeplink-button"
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+                >
+                  <ExternalLink className="h-4 w-4" /> Launch &amp; Connect Agent
+                </a>
+              )}
+              <Button onClick={pairLocalAgent} variant="outline" disabled={pairingBusy || !agentToken} className="gap-2" data-testid="agent-auto-connect-button">
                 {pairingBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlugZap className="h-4 w-4" />}
-                Auto-Connect Local Agent
+                Auto-Connect Local
               </Button>
               <Button
                 type="button"
@@ -576,7 +634,7 @@ export default function ExamRunner() {
                 className="gap-1.5"
                 data-testid="agent-recheck-button"
               >
-                <RefreshCw className="h-4 w-4" /> Check status
+                <RefreshCw className="h-4 w-4" /> Check
               </Button>
             </div>
 
@@ -622,6 +680,17 @@ export default function ExamRunner() {
       )}
 
       <div className="mx-auto max-w-5xl px-4 pt-4">
+        {proctorWarning && (
+          <div className="mb-3 flex items-start justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900" data-testid="proctor-warning-banner">
+            <div>
+              <p className="font-semibold">Live message from exam proctor ({proctorWarning.issuedBy || "HR Proctor"})</p>
+              <p className="mt-0.5">{proctorWarning.message}</p>
+            </div>
+            <button type="button" onClick={() => setProctorWarning(null)} aria-label="Dismiss warning" className="text-amber-700 hover:text-amber-950">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
         <MediaMonitor sessionId={session.id} onEvent={report} />
       </div>
 
@@ -697,6 +766,15 @@ export default function ExamRunner() {
                   <Button
                     type="button"
                     size="sm"
+                    variant="outline"
+                    data-testid="toggle-custom-stdin-button"
+                    onClick={() => setCustomStdinOpen((v) => !v)}
+                  >
+                    Custom stdin
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
                     disabled={runningCode}
                     data-testid="run-code-button"
                     onClick={() => runExampleTests(q)}
@@ -707,6 +785,31 @@ export default function ExamRunner() {
                   </Button>
                 </div>
               </div>
+              {customStdinOpen && (
+                <div className="rounded-lg border bg-muted/30 p-3 space-y-2" data-testid="custom-stdin-panel">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-medium text-muted-foreground">Custom Stdin Input (scratch test)</label>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={runningCode}
+                      data-testid="run-custom-stdin-button"
+                      onClick={() => runExampleTests(q, { useCustomInput: true })}
+                    >
+                      Run custom input
+                    </Button>
+                  </div>
+                  <textarea
+                    rows={3}
+                    data-testid="custom-stdin-textarea"
+                    value={customStdin[q.id] || ""}
+                    onChange={(e) => setCustomStdin((prev) => ({ ...prev, [q.id]: e.target.value }))}
+                    className="w-full rounded-md border bg-background p-2 font-mono text-xs"
+                    placeholder="Enter stdin lines here..."
+                  />
+                </div>
+              )}
               <div className="code-editor-wrapper" data-testid="runner-code-editor">
                 <Editor
                   value={answers[q.id]?.code || ""}
@@ -720,22 +823,26 @@ export default function ExamRunner() {
               {runResult[q.id] && (
                 <div className="space-y-2 rounded-lg border bg-muted/30 p-3 text-xs" data-testid="code-run-results">
                   <div className="flex items-center justify-between font-semibold">
-                    <span>Example Test Output Comparison</span>
-                    <span className={runResult[q.id].passed === runResult[q.id].total && runResult[q.id].total > 0 ? "text-emerald-700" : "text-amber-700"}>
-                      Passed {runResult[q.id].passed} / {runResult[q.id].total}
-                    </span>
+                    <span>{runResult[q.id].customRun ? "Custom Stdin Output" : "Example Test Output Comparison"}</span>
+                    {!runResult[q.id].customRun && (
+                      <span className={runResult[q.id].passed === runResult[q.id].total && runResult[q.id].total > 0 ? "text-emerald-700" : "text-amber-700"}>
+                        Passed {runResult[q.id].passed} / {runResult[q.id].total}
+                      </span>
+                    )}
                   </div>
                   {runResult[q.id].error && <p className="text-destructive">{runResult[q.id].error}</p>}
                   {(runResult[q.id].results || []).map((r) => (
-                    <div key={r.index} className={`rounded border p-2.5 font-mono ${r.passed ? "border-emerald-300 bg-emerald-50/70" : "border-red-300 bg-red-50/70"}`}>
+                    <div key={r.index} className={`rounded border p-2.5 font-mono ${runResult[q.id].customRun ? "border-slate-300 bg-background" : r.passed ? "border-emerald-300 bg-emerald-50/70" : "border-red-300 bg-red-50/70"}`}>
                       <div className="mb-1 flex items-center justify-between font-sans font-semibold">
-                        <span>Example {r.index}</span>
-                        <span className={r.passed ? "text-emerald-700" : "text-red-700"}>
-                          {r.passed ? "PASS" : r.timedOut ? "TIMEOUT" : "WRONG ANSWER"}
-                        </span>
+                        <span>{runResult[q.id].customRun ? "Scratch Run" : `Example ${r.index}`}</span>
+                        {!runResult[q.id].customRun && (
+                          <span className={r.passed ? "text-emerald-700" : "text-red-700"}>
+                            {r.passed ? "PASS" : r.timedOut ? "TIMEOUT" : "WRONG ANSWER"}
+                          </span>
+                        )}
                       </div>
                       <p className="whitespace-pre-wrap text-muted-foreground">Input: {r.input || "(empty)"}</p>
-                      <p className="whitespace-pre-wrap">Expected: {r.expected || "(empty)"}</p>
+                      {!runResult[q.id].customRun && <p className="whitespace-pre-wrap">Expected: {r.expected || "(empty)"}</p>}
                       <p className="whitespace-pre-wrap">Actual:   {r.actual || "(empty)"}</p>
                       {r.stderr && <p className="mt-1 whitespace-pre-wrap text-destructive">Stderr: {r.stderr}</p>}
                     </div>

@@ -10,9 +10,9 @@ emitter.setMaxListeners(5000);
 
 const REDIS_CHANNEL = 'examguard:security:events';
 
-function emitLocal(companyId, payload) {
-  if (!companyId) return;
-  emitter.emit(`company:${String(companyId)}`, payload);
+function emitLocal(channelKey, payload) {
+  if (!channelKey) return;
+  emitter.emit(String(channelKey), payload);
 }
 
 if (redis.isEnabled()) {
@@ -21,7 +21,8 @@ if (redis.isEnabled()) {
     if (ch !== REDIS_CHANNEL) return;
     try {
       const msg = JSON.parse(raw);
-      emitLocal(msg.companyId, msg.payload);
+      const key = msg.channelKey || (msg.companyId ? `company:${String(msg.companyId)}` : null);
+      emitLocal(key, msg.payload);
     } catch { /* ignore */ }
   });
 }
@@ -29,24 +30,30 @@ if (redis.isEnabled()) {
 if (cluster.isWorker) {
   process.on('message', (msg) => {
     if (msg && msg.__bus === 'security') {
-      emitLocal(msg.companyId, msg.payload);
+      const key = msg.channelKey || (msg.companyId ? `company:${String(msg.companyId)}` : null);
+      emitLocal(key, msg.payload);
     }
   });
 }
 
-function publish(companyId, payload) {
-  if (!companyId) return;
+function publishChannel(channelKey, payload) {
+  if (!channelKey) return;
   const full = { ...payload, ts: payload.ts || Date.now() };
   if (redis.isReady()) {
     // Redis Pub/Sub fans out to every node (including this worker via subscription)
-    redis.cmd('PUBLISH', REDIS_CHANNEL, JSON.stringify({ companyId: String(companyId), payload: full }))
-      .catch(() => emitLocal(companyId, full));
+    redis.cmd('PUBLISH', REDIS_CHANNEL, JSON.stringify({ channelKey: String(channelKey), payload: full }))
+      .catch(() => emitLocal(channelKey, full));
     return;
   }
-  emitLocal(companyId, full);
+  emitLocal(channelKey, full);
   if (cluster.isWorker && process.send) {
-    try { process.send({ __bus: 'security', companyId: String(companyId), payload: full }); } catch { /* ignore */ }
+    try { process.send({ __bus: 'security', channelKey: String(channelKey), payload: full }); } catch { /* ignore */ }
   }
+}
+
+function publish(companyId, payload) {
+  if (!companyId) return;
+  publishChannel(`company:${String(companyId)}`, payload);
 }
 
 function subscribe(companyId, listener) {
@@ -55,8 +62,19 @@ function subscribe(companyId, listener) {
   return () => emitter.off(channel, listener);
 }
 
+function publishSession(sessionId, payload) {
+  if (!sessionId) return;
+  publishChannel(`session:${String(sessionId)}`, payload);
+}
+
+function subscribeSession(sessionId, listener) {
+  const channel = `session:${String(sessionId)}`;
+  emitter.on(channel, listener);
+  return () => emitter.off(channel, listener);
+}
+
 function subscriberCount() {
   return emitter.eventNames().reduce((sum, name) => sum + emitter.listenerCount(name), 0);
 }
 
-module.exports = { publish, subscribe, subscriberCount };
+module.exports = { publish, subscribe, publishSession, subscribeSession, subscriberCount };

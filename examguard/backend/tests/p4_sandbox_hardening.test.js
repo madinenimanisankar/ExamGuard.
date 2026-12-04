@@ -159,4 +159,28 @@ describe('Coding Sandbox Security & Fail-Closed Hardening (Phase 6)', () => {
       expect(res.status).toBe('pending_review');
     }
   });
+
+  test('supports single-compile Docker args and arbitrary Java public class names', () => {
+    expect(evaluator.extractJavaClassName('public class Solution { public static void main(String[] a) {} }')).toBe('Solution');
+    expect(evaluator.extractJavaClassName('class Helper {}')).toBe('Main');
+
+    const cmpArgs = evaluator.buildDockerCompileArgs({
+      containerName: 'eg-cmp-java',
+      dir: '/tmp/work1',
+      language: 'java',
+      filename: 'Solution.java',
+    });
+    expect(cmpArgs.join(' ')).toContain('--network=none');
+    expect(cmpArgs.join(' ')).toContain('javac -d /work /work/Solution.java');
+
+    const runArgs = evaluator.buildDockerCompiledRunArgs({
+      containerName: 'eg-run-java',
+      dir: '/tmp/work1',
+      language: 'java',
+      javaClass: 'Solution',
+    });
+    expect(runArgs).toContain('--read-only');
+    expect(runArgs).toContain('--cap-drop=ALL');
+    expect(runArgs.join(' ')).toContain('java -Xmx96m -cp /work Solution');
+  });
 });

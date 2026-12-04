@@ -324,6 +324,7 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
     );
 
     expect(await screen.findByTestId("agent-gate-overlay")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-deeplink-button")).toHaveAttribute("href", expect.stringContaining("examguard://pair?token="));
     expect(screen.getByTestId("agent-auto-connect-button")).toBeInTheDocument();
     unmount();
 
@@ -447,5 +448,62 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
     expect(await screen.findByTestId("code-run-results")).toBeInTheDocument();
     expect(screen.getByTestId("code-run-results")).toHaveTextContent("Passed 1 / 1");
     expect(screen.getByTestId("code-run-results")).toHaveTextContent("PASS");
+
+    await waitFor(() => expect(screen.getByTestId("run-code-button")).not.toBeDisabled());
+    fireEvent.click(screen.getByTestId("toggle-custom-stdin-button"));
+    expect(screen.getByTestId("custom-stdin-panel")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("custom-stdin-textarea"), { target: { value: "10 20" } });
+    fireEvent.click(screen.getByTestId("run-custom-stdin-button"));
+    await waitFor(() => {
+      expect(http.post).toHaveBeenCalledWith(
+        "/attempts/session/sess-code-1/run-code",
+        expect.objectContaining({ customInput: "10 20" }),
+        expect.any(Object)
+      );
+    });
+  });
+
+  test("ExamMonitor active session modal exposes live proctor warning and termination controls", async () => {
+    http.get.mockImplementation((url) => {
+      if (url.startsWith("/exams/")) {
+        return Promise.resolve({
+          data: { exam: { _id: "ex1", title: "Live Exam", monitoring: { thresholds: {}, weights: {}, prohibitedList: [] } } },
+        });
+      }
+      if (url.includes("/events")) return Promise.resolve({ data: { events: [] } });
+      if (url.includes("/media")) return Promise.resolve({ data: { media: [] } });
+      return Promise.resolve({
+        data: {
+          sessions: [
+            {
+              id: "sess-live-1",
+              candidate: { name: "Bob", email: "bob@test.com" },
+              status: "active",
+              startedAt: new Date().toISOString(),
+              endsAt: new Date(Date.now() + 600000).toISOString(),
+              riskScore: 60,
+              peakRiskScore: 60,
+              alertsCount: 2,
+            },
+          ],
+          pagination: { page: 1, limit: 25, total: 1, totalPages: 1 },
+        },
+      });
+    });
+
+    render(
+      <MemoryRouter>
+        <ExamMonitor />
+      </MemoryRouter>
+    );
+
+    const row = await screen.findByTestId("session-row-sess-live-1");
+    fireEvent.click(row);
+    expect(await screen.findByTestId("proctor-intervention-box")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("proctor-warn-input"), { target: { value: "Keep your face centered" } });
+    fireEvent.click(screen.getByTestId("proctor-warn-button"));
+    await waitFor(() => {
+      expect(http.post).toHaveBeenCalledWith("/security/sessions/sess-live-1/warn", { message: "Keep your face centered" });
+    });
   });
 });

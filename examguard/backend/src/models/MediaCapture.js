@@ -12,12 +12,15 @@ const mediaCaptureSchema = new Schema(
     trigger: { type: String, default: 'periodic', maxlength: 60 },
     storageProvider: { type: String, enum: ['mongodb', 's3'], default: 'mongodb' },
     dataUrl: { type: String, default: '', maxlength: 750000 },
+    objectKey: { type: String, default: '', maxlength: 500 },
     objectUrl: { type: String, default: '', maxlength: 1000 },
     capturedAt: { type: Date, default: Date.now },
+    expiresAt: { type: Date, default: null },
   },
   { timestamps: true }
 );
 
 mediaCaptureSchema.index({ sessionId: 1, capturedAt: -1 });
+mediaCaptureSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 module.exports = mongoose.model('MediaCapture', mediaCaptureSchema);

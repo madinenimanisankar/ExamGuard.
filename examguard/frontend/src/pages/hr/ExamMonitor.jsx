@@ -9,7 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
-import { RefreshCw, SlidersHorizontal, Save, Loader2, Radio, Clock, Camera } from "lucide-react";
+import { RefreshCw, SlidersHorizontal, Save, Loader2, Radio, Clock, Camera, MessageSquareWarning, OctagonX } from "lucide-react";
 
 const WEIGHT_KEYS = [
   "tab_hidden", "window_blur", "fullscreen_exit", "copy_attempt", "paste_attempt",
@@ -44,6 +44,9 @@ export default function ExamMonitor() {
   const [timelineEvents, setTimelineEvents] = useState([]);
   const [timelineMedia, setTimelineMedia] = useState([]);
   const [timelineLoading, setTimelineLoading] = useState(false);
+  const [warnText, setWarnText] = useState("");
+  const [terminateReason, setTerminateReason] = useState("");
+  const [interveneBusy, setInterveneBusy] = useState(false);
 
   const loadSessions = useCallback(() => {
     const params = new URLSearchParams({ examId, page: String(page), limit: "25" });
@@ -181,6 +184,44 @@ export default function ExamMonitor() {
       toast.error(apiError(e));
     } finally {
       setSavingRules(false);
+    }
+  };
+
+  const sendWarning = async () => {
+    if (!timelineSession || interveneBusy) return;
+    const msg = warnText.trim();
+    if (msg.length < 3) {
+      toast.error("Enter a warning message (at least 3 characters)");
+      return;
+    }
+    const sid = timelineSession.id || timelineSession._id;
+    setInterveneBusy(true);
+    try {
+      await http.post(`/security/sessions/${sid}/warn`, { message: msg });
+      toast.success("Live warning sent to candidate");
+      setWarnText("");
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setInterveneBusy(false);
+    }
+  };
+
+  const terminateActiveSession = async () => {
+    if (!timelineSession || interveneBusy) return;
+    const sid = timelineSession.id || timelineSession._id;
+    const reason = terminateReason.trim() || "Session terminated by exam proctor";
+    setInterveneBusy(true);
+    try {
+      await http.post(`/security/sessions/${sid}/terminate`, { reason });
+      toast.success("Candidate session terminated and submitted");
+      setTimelineSession((prev) => (prev ? { ...prev, status: "submitted" } : null));
+      setTerminateReason("");
+      loadSessions();
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setInterveneBusy(false);
     }
   };
 
@@ -335,6 +376,35 @@ export default function ExamMonitor() {
             <div className="flex justify-center py-8"><Loader2 className="h-6 w-6 animate-spin text-primary" /></div>
           ) : (
             <div className="space-y-5">
+              {timelineSession?.status === "active" && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3.5 space-y-3" data-testid="proctor-intervention-box">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-amber-900">Live Proctor Intervention</p>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      value={warnText}
+                      onChange={(e) => setWarnText(e.target.value)}
+                      placeholder="Send live warning message to candidate screen…"
+                      className="flex-1 rounded-lg border bg-background px-2.5 py-1.5 text-xs"
+                      data-testid="proctor-warn-input"
+                    />
+                    <Button size="sm" variant="outline" onClick={sendWarning} disabled={interveneBusy} data-testid="proctor-warn-button" className="gap-1.5">
+                      <MessageSquareWarning className="h-3.5 w-3.5" /> Send warning
+                    </Button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      value={terminateReason}
+                      onChange={(e) => setTerminateReason(e.target.value)}
+                      placeholder="Termination audit reason (optional)…"
+                      className="flex-1 rounded-lg border bg-background px-2.5 py-1.5 text-xs"
+                      data-testid="proctor-terminate-reason"
+                    />
+                    <Button size="sm" variant="destructive" onClick={terminateActiveSession} disabled={interveneBusy} data-testid="proctor-terminate-button" className="gap-1.5">
+                      <OctagonX className="h-3.5 w-3.5" /> Force-submit / Terminate
+                    </Button>
+                  </div>
+                </div>
+              )}
               <div>
                 <h3 className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                   <Camera className="h-3.5 w-3.5" /> Saved video, camera &amp; audio captures ({timelineMedia.length})

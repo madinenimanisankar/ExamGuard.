@@ -103,6 +103,8 @@ router.post('/security/alerts/:id/review', requireAuth, requireHr, security.revi
 router.get('/security/sessions', requireAuth, requireHr, security.sessions);
 router.get('/security/sessions/:sessionId/events', requireAuth, requireHr, security.sessionEvents);
 router.get('/security/sessions/:sessionId/media', requireAuth, requireHr, security.sessionMedia);
+router.post('/security/sessions/:sessionId/warn', requireAuth, requireHr, security.warnSession);
+router.post('/security/sessions/:sessionId/terminate', requireAuth, requireHr, security.terminateSession);
 
 // ---- Results ----
 router.get('/results/exams/:examId', requireAuth, requireHr, scopedExam, results.forExam);
@@ -114,6 +116,7 @@ router.get('/results/sessions/:sessionId', requireAuth, requireHr, results.forSe
 // ---- Candidate attempts ----
 router.post('/attempts/:examId/start', requireAuth, requireRole('candidate'), attempts.start);
 router.get('/attempts/session/:id', requireAuth, requireRole('candidate'), attempts.getSession);
+router.get('/attempts/session/:id/stream', requireAuth, requireRole('candidate'), attempts.stream);
 router.get('/attempts/session/:id/agent-status', requireAuth, requireRole('candidate'), attempts.agentStatus);
 router.post('/attempts/session/:id/agent-token', requireAuth, requireRole('candidate'), attempts.agentToken);
 router.put('/attempts/session/:id/answers', requireAuth, requireRole('candidate'), attempts.saveAnswer);

@@ -22,11 +22,30 @@ let state = {
 let hbTimer = null;
 let scanTimer = null;
 
+function parseDeepLinkUri(raw) {
+  if (!raw || typeof raw !== 'string' || !raw.toLowerCase().startsWith('examguard://')) return null;
+  try {
+    const parsed = new URL(raw);
+    const token = parsed.searchParams.get('token') || '';
+    const apiUrl = parsed.searchParams.get('api') || parsed.searchParams.get('apiUrl') || '';
+    return { token, apiUrl, action: parsed.hostname || parsed.pathname.replace(/^\/+/, '') || 'pair' };
+  } catch {
+    return null;
+  }
+}
+
 function parseArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a.startsWith('--token=')) out.token = a.slice(8);
+    if (a.startsWith('examguard://')) {
+      const uri = parseDeepLinkUri(a);
+      if (uri) {
+        if (uri.token) out.token = uri.token;
+        if (uri.apiUrl) out.apiUrl = uri.apiUrl;
+      }
+    } else if (a === '--background' || a === '-b') out.background = true;
+    else if (a.startsWith('--token=')) out.token = a.slice(8);
     else if (a === '--token' && argv[i + 1]) out.token = argv[++i];
     else if (a.startsWith('--api=')) out.apiUrl = a.slice(6);
     else if (a === '--api' && argv[i + 1]) out.apiUrl = argv[++i];
@@ -139,7 +158,18 @@ button{background:#0b1220;color:#fff;font-weight:600;cursor:pointer;border:none}
 </form></body></html>`;
 }
 
-function startBridgeServer() {
+async function forwardPairToRunningAgent({ token, apiUrl }) {
+  const res = await fetch(`http://127.0.0.1:${AGENT_PORT}/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token, apiUrl: apiUrl || 'http://localhost:5000' }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function startBridgeServer(onBusy) {
   const srv = http.createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -195,6 +225,14 @@ function startBridgeServer() {
     res.end(statusPageHtml());
   });
 
+  srv.on('error', (err) => {
+    if (err.code === 'EADDRINUSE' && typeof onBusy === 'function') {
+      onBusy(err);
+      return;
+    }
+    throw err;
+  });
+
   srv.listen(AGENT_PORT, '127.0.0.1', () => {
     console.log(`[agent] ExamGuard Companion Agent v${AGENT_VERSION} listening on http://127.0.0.1:${AGENT_PORT}`);
   });
@@ -203,7 +241,22 @@ function startBridgeServer() {
 
 if (require.main === module) {
   const args = parseArgs(process.argv.slice(2));
-  startBridgeServer();
+  startBridgeServer(async () => {
+    // Another background instance is already listening on AGENT_PORT.
+    // Forward any deep-link / CLI pairing token to it and exit cleanly.
+    if (args.token) {
+      try {
+        await forwardPairToRunningAgent({ token: args.token, apiUrl: args.apiUrl });
+        console.log('[agent] Forwarded pairing token to running background agent.');
+        process.exit(0);
+      } catch (e) {
+        console.error('[agent] Running agent rejected pairing:', e.message);
+        process.exit(1);
+      }
+    }
+    console.log(`[agent] Background instance already running on http://127.0.0.1:${AGENT_PORT}`);
+    process.exit(0);
+  });
   if (args.token) {
     pairSession({ token: args.token, apiUrl: args.apiUrl || 'http://localhost:5000' }).catch((e) => {
       console.error('[agent] Initial pairing failed:', e.message);
@@ -211,4 +264,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { pairSession, stopLoops, startBridgeServer };
+module.exports = { parseArgs, parseDeepLinkUri, pairSession, stopLoops, startBridgeServer, forwardPairToRunningAgent };

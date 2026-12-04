@@ -24,6 +24,7 @@ export default function MediaMonitor({ sessionId, onEvent }) {
   const [micOk, setMicOk] = useState(false);
   const [cvMode, setCvMode] = useState("initializing"); // faceapi_ready | native_face_detector | heuristic_only
   const [faceState, setFaceState] = useState("checking"); // ok | missing | multiple | obscured | checking
+  const [nudge, setNudge] = useState("");
   const [savedCount, setSavedCount] = useState(0);
   const [error, setError] = useState("");
   const videoRef = useRef(null);
@@ -55,6 +56,7 @@ export default function MediaMonitor({ sessionId, onEvent }) {
                 mimeType,
                 trigger,
                 storageProvider: "s3",
+                objectKey: presign.key || "",
                 objectUrl: presign.objectUrl,
                 capturedAt: new Date().toISOString(),
               });
@@ -272,7 +274,11 @@ export default function MediaMonitor({ sessionId, onEvent }) {
             multiFaceStreak = 0;
             awayStreak = 0;
             setFaceState("missing");
+            if (missingFaceStreak === 1) {
+              setNudge("No face visible — please center yourself in front of the camera");
+            }
             if (missingFaceStreak >= 2) {
+              setNudge("");
               emitWithCooldown("face_missing", { detail: "No face detected in webcam frame" }, () => {
                 captureSnapshot("face_missing");
                 recordShortClip("video", "face_missing", 3000);
@@ -283,6 +289,7 @@ export default function MediaMonitor({ sessionId, onEvent }) {
             missingFaceStreak = 0;
             awayStreak = 0;
             setFaceState("multiple");
+            setNudge("");
             if (multiFaceStreak >= 2) {
               emitWithCooldown("multiple_faces", { detail: `${detections.length} faces detected in webcam frame` }, () => {
                 captureSnapshot("multiple_faces");
@@ -304,13 +311,18 @@ export default function MediaMonitor({ sessionId, onEvent }) {
             if (turnedAway) {
               awayStreak += 1;
               setFaceState("away");
+              if (awayStreak === 1) {
+                setNudge("Head turned away — please look toward your exam screen");
+              }
               if (awayStreak >= 2) {
+                setNudge("");
                 emitWithCooldown("head_pose_away", { detail: "Head turned away from screen (68-point landmarks)" }, () => {
                   captureSnapshot("head_pose_away");
                 });
               }
             } else {
               awayStreak = 0;
+              setNudge("");
               setFaceState("ok");
             }
           }
@@ -366,6 +378,8 @@ export default function MediaMonitor({ sessionId, onEvent }) {
         src.connect(analyser);
         const samples = new Uint8Array(analyser.fftSize);
         let loudStreak = 0;
+        let calibrationSamples = [];
+        let speechThreshold = 0.028;
         audTimer = setInterval(() => {
           if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
           analyser.getByteTimeDomainData(samples);
@@ -375,7 +389,15 @@ export default function MediaMonitor({ sessionId, onEvent }) {
             sq += v * v;
           }
           const rms = Math.sqrt(sq / (samples.length / 2));
-          if (rms > 0.028) {
+          if (calibrationSamples.length < 3) {
+            calibrationSamples.push(rms);
+            if (calibrationSamples.length === 3) {
+              const avgAmbient = calibrationSamples.reduce((a, b) => a + b, 0) / 3;
+              speechThreshold = Math.min(0.12, Math.max(0.028, avgAmbient * 2.2));
+            }
+            return;
+          }
+          if (rms > speechThreshold) {
             loudStreak += 1;
             if (loudStreak >= 2) {
               emitWithCooldown("audio_activity", { detail: `Sustained voice/noise detected (RMS ${rms.toFixed(2)})` }, () => {
@@ -465,6 +487,11 @@ export default function MediaMonitor({ sessionId, onEvent }) {
         {sessionId && (
           <span className="text-muted-foreground" data-testid="media-saved-count">
             Saved clips/frames: <strong>{savedCount}</strong>
+          </span>
+        )}
+        {nudge && (
+          <span className="rounded bg-amber-100 px-2 py-0.5 font-medium text-amber-800" data-testid="media-gentle-nudge">
+            {nudge}
           </span>
         )}
       </div>

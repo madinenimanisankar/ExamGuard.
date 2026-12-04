@@ -4,6 +4,10 @@ const User = require('../models/User');
 const SecurityEvent = require('../models/SecurityEvent');
 const SecurityAlert = require('../models/SecurityAlert');
 const MediaCapture = require('../models/MediaCapture');
+const Question = require('../models/Question');
+const Submission = require('../models/Submission');
+const mediaStorage = require('../services/mediaStorage');
+const { finalizeSessionSubmissions } = require('../services/sessionSweeper');
 const engine = require('../services/securityEngine');
 const securityBus = require('../services/securityBus');
 const eventQueue = require('../services/eventQueue');
@@ -245,11 +249,76 @@ exports.sessionMedia = asyncHandler(async (req, res) => {
   const media = await MediaCapture.find({ sessionId: session._id })
     .sort({ capturedAt: -1 })
     .limit(40)
-    .select('_id kind mimeType trigger storageProvider dataUrl objectUrl capturedAt')
+    .select('_id kind mimeType trigger storageProvider dataUrl objectKey objectUrl capturedAt')
     .lean();
   res.json({
-    media: media.map((m) => ({ ...m, src: m.objectUrl || m.dataUrl })),
+    media: media.map((m) => {
+      const signedSrc = m.storageProvider === 's3'
+        ? (mediaStorage.createPresignedGetUrl({ keyOrUrl: m.objectKey || m.objectUrl, expiresSec: 900 }) || m.objectUrl)
+        : m.dataUrl;
+      return { ...m, src: signedSrc };
+    }),
   });
+});
+
+exports.warnSession = asyncHandler(async (req, res) => {
+  const session = await ExamSession.findById(req.params.sessionId).select('_id examId status').lean();
+  if (!session) throw new HttpError(404, 'Session not found');
+  const exam = await Exam.findOne({ _id: session.examId, companyId: req.user.companyId }).select('_id companyId title').lean();
+  if (!exam) throw new HttpError(404, 'Session not found');
+  if (session.status !== 'active') throw new HttpError(409, 'Only active exam sessions can receive live warnings');
+
+  const message = String(req.body?.message || '').trim().slice(0, 300);
+  if (message.length < 3) throw new HttpError(400, 'Warning message must be at least 3 characters');
+
+  const issuedAt = new Date().toISOString();
+  securityBus.publishSession(session._id, {
+    type: 'proctor_warning',
+    message,
+    issuedBy: req.user.name || req.user.email,
+    issuedAt,
+  });
+  logAuditAsync(req, 'security.session_warn', { targetType: 'session', targetId: session._id, meta: { examId: exam._id, message } });
+  res.json({ ok: true, issuedAt, message });
+});
+
+exports.terminateSession = asyncHandler(async (req, res) => {
+  const session = await ExamSession.findById(req.params.sessionId);
+  if (!session) throw new HttpError(404, 'Session not found');
+  const exam = await Exam.findOne({ _id: session.examId, companyId: req.user.companyId }).lean();
+  if (!exam) throw new HttpError(404, 'Session not found');
+  if (session.status !== 'active') throw new HttpError(409, 'Session is already closed');
+
+  const reason = String(req.body?.reason || 'Session terminated by exam proctor').trim().slice(0, 300);
+  const [questions, subs] = await Promise.all([
+    Question.find({ examId: session.examId }).sort({ order: 1 }).lean(),
+    Submission.find({ sessionId: session._id }),
+  ]);
+  const { autoScore, pendingReview } = await finalizeSessionSubmissions(session, questions, subs, exam);
+  session.status = 'submitted';
+  session.submittedAt = new Date();
+  session.terminatedByProctor = true;
+  session.terminationReason = reason;
+  await session.save();
+  cache.del(`sess:${session._id}`);
+
+  securityBus.publishSession(session._id, {
+    type: 'session_terminated',
+    reason,
+    terminatedAt: session.submittedAt.toISOString(),
+  });
+  securityBus.publish(exam.companyId, {
+    type: 'session_update',
+    examId: String(exam._id),
+    sessionId: String(session._id),
+    status: 'submitted',
+    riskScore: session.riskScore,
+    peakRiskScore: session.peakRiskScore,
+    alertsCount: session.alertsCount,
+    lastActivityAt: session.submittedAt.toISOString(),
+  });
+  logAuditAsync(req, 'security.session_terminate', { targetType: 'session', targetId: session._id, meta: { examId: exam._id, reason, autoScore, pendingReview } });
+  res.json({ ok: true, status: session.status, reason });
 });
 
 // Real-time Server-Sent Events (SSE) stream for HR monitors and alerts consoles.

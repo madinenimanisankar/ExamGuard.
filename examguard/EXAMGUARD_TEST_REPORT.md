@@ -8,12 +8,12 @@
 
 | Layer | Command | Result | Scope & Notes |
 |---|---|---|---|
-| **Backend (Jest)** | `cd backend; npm test` | **7 / 7 suites, 35 / 35 tests PASS** (`8.05 s`) | Re-verified after final `sessionSweeper.js` fix. Covers security hardening (`p0`), auth/RBAC (`p1`), exam/attempt security (`p1`), reliability/sweeper (`p2`), companion agent (`p3`), C/C++/Java/Python/JS sandbox hardening (`p4`), admin governance, exam config persistence, `head_pose_away` alert creation, and S3 SigV4 presigning (`p5`). |
-| **Frontend Unit & Component (RTL/Jest)** | `cd frontend; npm test -- --watchAll=false` | **9 / 9 tests PASS** (`33.896 s`) | Covers login, role dashboards, `ExamQuestions`, `ExamMonitor` (alert sources, `head_pose_away`, no demo simulator), and `ExamRunner` (coding run/submit flow) with mocked API responses (`resetMocks: true`). |
-| **Frontend Lint (ESLint)** | `cd frontend; npx eslint src` | **0 errors, 0 warnings** | Verified across `frontend/src` after cleaning unused imports in `badge.jsx`, `calendar.jsx`, and `use-toast.js`. |
-| **Frontend Production Build** | `cd frontend; CI=true npm run build` | **PASS** | Compiled cleanly (`123.89 kB` main JS bundle + `324.8 kB` lazy `@vladmandic/face-api` chunk). |
-| **Desktop Companion Agent** | `cd agent; npm test` | **4 / 4 tests PASS** (`168.4 ms`) | Verified allowlisted remote desktop / screen-sharing detector behavior and status reporting. |
-| **Live End-to-End (Playwright Chrome + MongoDB Atlas)** | `npx playwright test` (via `scratch/run_e2e_and_bench.js`) | **1 / 1 full lifecycle PASS** (`25.8 s` / `27.0 s` total) | Live backend (`127.0.0.1:5000`), live frontend (`127.0.0.1:3000`), real MongoDB Atlas. Exercises `/api/ready`, Admin 4-tab governance, HR `AlertsConsole`, exam config persistence, MCQ (`5` marks) + multi-line Coding (`10` marks), `publish` (`200`), `ExamMonitor`, Candidate invite accept (`200`), `start` (`200`), `Run code` (`Passed 1 / 1`, `PASS`), `Submit exam` (`200`, score `15`), `logout-all` (`200`), HR Results feedback inspection (`Passed 1/1 hidden test cases`), and automatic DB cleanup of temporary `E2E *` documents. |
+| **Backend (Jest)** | `cd backend; npm test` | **7 / 7 suites, 37 / 37 tests PASS** (`8.705 s`) | Latest run after all proctor intervention, S3 GET presign, single-compile Docker, Java class detection, and custom-stdin edits. Covers `p0`–`p5`. |
+| **Frontend Unit & Component (RTL/Jest)** | `cd frontend; $env:CI="true"; npm test -- --watchAll=false` | **10 / 10 tests PASS** (`13.386 s`) | Latest run. Covers login, dashboards, `ExamQuestions`, `ExamMonitor` (alert sources + live proctor intervention), `ExamRunner` (`examguard://` deep link, auto-connect, coding Run Code + Custom stdin, submit). |
+| **Frontend Lint (ESLint)** | `cd frontend; npx eslint src` | **0 errors, 0 warnings** | Latest run across `frontend/src`. |
+| **Frontend Production Build** | `cd frontend; $env:CI="true"; npm run build` | **PASS** | Latest run compiled cleanly (`123.9 kB` main JS bundle + `324.8 kB` lazy `@vladmandic/face-api` chunk). |
+| **Desktop Companion Agent** | `cd agent; npm test` | **6 / 6 tests PASS** (`173.4 ms`) | Latest run verifying remote desktop/port scanners, `examguard://` deep-link URI parsing, and `HKCU` Windows setup registry command generation. |
+| **Live End-to-End (Playwright Chrome + MongoDB Atlas)** | `npx playwright test` (prior pre-agent-deeplink run) | **1 / 1 full lifecycle PASS** (`25.8 s` / `27.0 s` total) | Ran on the prior revision before this batch of proctor-intervention, custom-stdin, and `examguard://` agent enhancements. |
 
 ---
 

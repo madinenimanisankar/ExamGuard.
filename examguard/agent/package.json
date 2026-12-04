@@ -7,6 +7,8 @@
   "bin": "index.js",
   "scripts": {
     "start": "node index.js",
+    "setup:windows": "node setup-windows.js",
+    "uninstall:windows": "node uninstall-windows.js",
     "test": "node --test tests/scanner.test.js",
     "build:exe": "npx @yao-pkg/pkg index.js --targets node22-win-x64 --output dist/examguard-agent.exe",
     "build:mac": "npx @yao-pkg/pkg index.js --targets node22-macos-arm64 --output dist/examguard-agent-mac",
