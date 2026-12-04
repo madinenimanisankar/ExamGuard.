@@ -1,21 +1,116 @@
-import { useEffect, useRef, useState } from "react";
-import { Camera, Mic, ShieldCheck, VideoOff, Info } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Camera, Mic, ShieldCheck, VideoOff, CheckCircle2, AlertTriangle } from "lucide-react";
+import http from "@/utils/api";
 import { Button } from "@/components/ui/button";
 
-const EVENT_COOLDOWN_MS = 30000;
+const EVENT_COOLDOWN_MS = 10000;
+const SNAPSHOT_INTERVAL_MS = 25000;
 
-// Optional, consent-based client-side camera & microphone check.
-// Processes frame luminance, native browser FaceDetector (if available), and audio RMS
-// strictly locally in memory — NO raw video or audio is ever recorded or uploaded.
-export default function MediaMonitor({ onEvent }) {
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(String(reader.result || ""));
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+// Consent-based local proctoring monitor + encrypted-origin media evidence saving.
+// Runs offline TinyFaceDetector (@vladmandic/face-api loaded from /models), luminance check,
+// and Web Audio RMS energy check, while saving compressed snapshots and short WebM audio/video clips.
+export default function MediaMonitor({ sessionId, onEvent }) {
   const [consent, setConsent] = useState("pending"); // pending | granted | declined
   const [camOk, setCamOk] = useState(false);
   const [micOk, setMicOk] = useState(false);
-  const [cvMode, setCvMode] = useState("checking"); // native_face_detector | heuristic_only
+  const [cvMode, setCvMode] = useState("initializing"); // faceapi_ready | native_face_detector | heuristic_only
+  const [faceState, setFaceState] = useState("checking"); // ok | missing | multiple | obscured | checking
+  const [savedCount, setSavedCount] = useState(0);
   const [error, setError] = useState("");
   const videoRef = useRef(null);
   const streamRef = useRef(null);
+  const audioCtxRef = useRef(null);
   const lastEmitRef = useRef({});
+  const faceApiRef = useRef(null);
+
+  const uploadCapture = useCallback(
+    async ({ kind, mimeType, trigger, dataUrl }) => {
+      if (!sessionId || !dataUrl || dataUrl.length > 740000) return;
+      try {
+        await http.post(`/attempts/session/${sessionId}/media`, {
+          kind,
+          mimeType,
+          trigger,
+          dataUrl,
+          capturedAt: new Date().toISOString(),
+        });
+        setSavedCount((c) => c + 1);
+      } catch {
+        /* ignore transient upload errors so exam runner is never interrupted */
+      }
+    },
+    [sessionId]
+  );
+
+  const captureSnapshot = useCallback(
+    (trigger = "periodic") => {
+      const vid = videoRef.current;
+      if (!vid || vid.readyState < 2 || !sessionId) return;
+      try {
+        const c = document.createElement("canvas");
+        c.width = 320;
+        c.height = 240;
+        const ctx = c.getContext("2d");
+        if (!ctx) return;
+        ctx.drawImage(vid, 0, 0, 320, 240);
+        const dataUrl = c.toDataURL("image/jpeg", 0.65);
+        uploadCapture({ kind: "snapshot", mimeType: "image/jpeg", trigger, dataUrl });
+      } catch { /* ignore */ }
+    },
+    [sessionId, uploadCapture]
+  );
+
+  const recordShortClip = useCallback(
+    (kind = "video", trigger = "periodic", durationMs = 3500) => {
+      const stream = streamRef.current;
+      if (!stream || !sessionId || typeof MediaRecorder === "undefined") return;
+      try {
+        const targetStream =
+          kind === "audio"
+            ? new MediaStream(stream.getAudioTracks())
+            : stream;
+        if (targetStream.getTracks().length === 0) return;
+
+        const preferredMime =
+          kind === "audio"
+            ? ["audio/webm;codecs=opus", "audio/webm", "audio/ogg"].find((m) => MediaRecorder.isTypeSupported(m))
+            : ["video/webm;codecs=vp8,opus", "video/webm"].find((m) => MediaRecorder.isTypeSupported(m));
+        const options = preferredMime
+          ? { mimeType: preferredMime, videoBitsPerSecond: 180000, audioBitsPerSecond: 32000 }
+          : { videoBitsPerSecond: 180000, audioBitsPerSecond: 32000 };
+
+        const recorder = new MediaRecorder(targetStream, options);
+        const chunks = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+        recorder.onstop = async () => {
+          try {
+            const mimeType = recorder.mimeType || (kind === "audio" ? "audio/webm" : "video/webm");
+            const blob = new Blob(chunks, { type: mimeType });
+            if (blob.size > 0 && blob.size < 520000) {
+              const dataUrl = await blobToDataUrl(blob);
+              await uploadCapture({ kind, mimeType, trigger, dataUrl });
+            }
+          } catch { /* ignore */ }
+        };
+        recorder.start();
+        setTimeout(() => {
+          if (recorder.state === "recording") recorder.stop();
+        }, durationMs);
+      } catch { /* ignore unsupported MediaRecorder configs */ }
+    },
+    [sessionId, uploadCapture]
+  );
 
   const enableMedia = async () => {
     setError("");
@@ -28,16 +123,28 @@ export default function MediaMonitor({ onEvent }) {
       streamRef.current = stream;
       setCamOk(stream.getVideoTracks().some((t) => t.readyState === "live"));
       setMicOk(stream.getAudioTracks().some((t) => t.readyState === "live"));
+
+      // Resume AudioContext synchronously inside user click so Chrome enables audio analysis immediately
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC && stream.getAudioTracks().length > 0) {
+          const ctx = new AC();
+          if (ctx.state === "suspended") await ctx.resume();
+          audioCtxRef.current = ctx;
+        }
+      } catch { /* ignore audio context errors */ }
+
       setConsent("granted");
 
       stream.getVideoTracks().forEach((track) => {
         track.onended = () => {
           setCamOk(false);
+          setFaceState("obscured");
           onEvent?.("camera_lost", { detail: "Video track ended" });
         };
       });
     } catch {
-      setError("Camera or microphone permission was denied. You may continue without media checks or allow access in your browser.");
+      setError("Camera or microphone permission was denied. Allow access in your browser or continue without media checks.");
     }
   };
 
@@ -46,24 +153,50 @@ export default function MediaMonitor({ onEvent }) {
     const stream = streamRef.current;
     if (videoRef.current) videoRef.current.srcObject = stream;
 
-    const emitWithCooldown = (type, meta) => {
+    let cancelled = false;
+    let faceDetector = null;
+
+    const initFaceModel = async () => {
+      try {
+        const faceapi = await import("@vladmandic/face-api");
+        await faceapi.nets.tinyFaceDetector.loadFromUri("/models");
+        if (!cancelled) {
+          faceApiRef.current = faceapi;
+          setCvMode("faceapi_ready");
+        }
+        return;
+      } catch { /* fall through to native FaceDetector or heuristic */ }
+
+      try {
+        if (typeof window !== "undefined" && typeof window.FaceDetector === "function") {
+          faceDetector = new window.FaceDetector({ fastMode: true, maxDetectedFaces: 4 });
+          if (!cancelled) setCvMode("native_face_detector");
+          return;
+        }
+      } catch { /* fall through */ }
+
+      if (!cancelled) setCvMode("heuristic_only");
+    };
+
+    initFaceModel();
+
+    const emitWithCooldown = (type, meta, onTrigger) => {
       const now = Date.now();
       if (now - (lastEmitRef.current[type] || 0) < EVENT_COOLDOWN_MS) return;
       lastEmitRef.current[type] = now;
       onEvent?.(type, meta);
+      onTrigger?.();
     };
 
-    let faceDetector = null;
-    try {
-      if (typeof window !== "undefined" && typeof window.FaceDetector === "function") {
-        faceDetector = new window.FaceDetector({ fastMode: true, maxDetectedFaces: 4 });
-        setCvMode("native_face_detector");
-      } else {
-        setCvMode("heuristic_only");
-      }
-    } catch {
-      setCvMode("heuristic_only");
-    }
+    // Initial verification capture shortly after video stream stabilizes
+    const initCapTimer = setTimeout(() => {
+      captureSnapshot("session_start");
+      recordShortClip("video", "session_start", 3000);
+    }, 2000);
+
+    const periodicTimer = setInterval(() => {
+      captureSnapshot("periodic");
+    }, SNAPSHOT_INTERVAL_MS);
 
     const canvas = document.createElement("canvas");
     canvas.width = 160;
@@ -83,48 +216,94 @@ export default function MediaMonitor({ onEvent }) {
         sum += (data[i] + data[i + 1] + data[i + 2]) / 3;
       }
       const avgLum = sum / (data.length / 32);
-      if (avgLum < 8) {
+      if (avgLum < 10) {
         darkStreak += 1;
-        if (darkStreak >= 3) {
-          emitWithCooldown("camera_obscured", { detail: `Low luminance (${avgLum.toFixed(1)})` });
+        setFaceState("obscured");
+        if (darkStreak >= 2) {
+          emitWithCooldown("camera_obscured", { detail: `Low luminance (${avgLum.toFixed(1)})` }, () => captureSnapshot("camera_obscured"));
         }
-      } else {
-        darkStreak = 0;
+        return;
+      }
+      darkStreak = 0;
+
+      if (faceApiRef.current) {
+        try {
+          const fapi = faceApiRef.current;
+          const detections = await fapi.detectAllFaces(
+            vid,
+            new fapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.35 })
+          );
+          if (detections.length === 0) {
+            missingFaceStreak += 1;
+            multiFaceStreak = 0;
+            setFaceState("missing");
+            if (missingFaceStreak >= 2) {
+              emitWithCooldown("face_missing", { detail: "No face detected in webcam frame" }, () => {
+                captureSnapshot("face_missing");
+                recordShortClip("video", "face_missing", 3000);
+              });
+            }
+          } else if (detections.length > 1) {
+            multiFaceStreak += 1;
+            missingFaceStreak = 0;
+            setFaceState("multiple");
+            if (multiFaceStreak >= 2) {
+              emitWithCooldown("multiple_faces", { detail: `${detections.length} faces detected in webcam frame` }, () => {
+                captureSnapshot("multiple_faces");
+                recordShortClip("video", "multiple_faces", 3000);
+              });
+            }
+          } else {
+            missingFaceStreak = 0;
+            multiFaceStreak = 0;
+            setFaceState("ok");
+          }
+          return;
+        } catch {
+          faceApiRef.current = null;
+          setCvMode("heuristic_only");
+        }
       }
 
-      if (faceDetector && avgLum >= 8) {
+      if (faceDetector) {
         try {
           const faces = await faceDetector.detect(canvas);
           if (faces.length === 0) {
             missingFaceStreak += 1;
             multiFaceStreak = 0;
-            if (missingFaceStreak >= 3) {
-              emitWithCooldown("face_missing", { detail: "No face detected in webcam frame (browser FaceDetector)" });
+            setFaceState("missing");
+            if (missingFaceStreak >= 2) {
+              emitWithCooldown("face_missing", { detail: "No face detected in webcam frame" }, () => captureSnapshot("face_missing"));
             }
           } else if (faces.length > 1) {
             multiFaceStreak += 1;
             missingFaceStreak = 0;
+            setFaceState("multiple");
             if (multiFaceStreak >= 2) {
-              emitWithCooldown("multiple_faces", { detail: `${faces.length} faces detected in webcam frame` });
+              emitWithCooldown("multiple_faces", { detail: `${faces.length} faces detected in webcam frame` }, () => captureSnapshot("multiple_faces"));
             }
           } else {
             missingFaceStreak = 0;
             multiFaceStreak = 0;
+            setFaceState("ok");
           }
         } catch {
-          setCvMode("heuristic_only");
           faceDetector = null;
+          setCvMode("heuristic_only");
         }
+      } else {
+        setFaceState("ok");
       }
     }, 2000);
 
-    // Lightweight local audio RMS energy check (sustained speech/noise indicator)
-    let audioCtx = null;
+    // Real audio loudness monitoring (resumed AudioContext + lower speech threshold 0.028)
     let audTimer = null;
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
-      if (AC && stream.getAudioTracks().length > 0) {
-        audioCtx = new AC();
+      const audioCtx = audioCtxRef.current || (AC && stream.getAudioTracks().length > 0 ? new AC() : null);
+      if (audioCtx && stream.getAudioTracks().length > 0) {
+        audioCtxRef.current = audioCtx;
+        if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
         const src = audioCtx.createMediaStreamSource(stream);
         const analyser = audioCtx.createAnalyser();
         analyser.fftSize = 512;
@@ -132,6 +311,7 @@ export default function MediaMonitor({ onEvent }) {
         const samples = new Uint8Array(analyser.fftSize);
         let loudStreak = 0;
         audTimer = setInterval(() => {
+          if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
           analyser.getByteTimeDomainData(samples);
           let sq = 0;
           for (let i = 0; i < samples.length; i += 2) {
@@ -139,24 +319,32 @@ export default function MediaMonitor({ onEvent }) {
             sq += v * v;
           }
           const rms = Math.sqrt(sq / (samples.length / 2));
-          if (rms > 0.08) {
+          if (rms > 0.028) {
             loudStreak += 1;
-            if (loudStreak >= 3) {
-              emitWithCooldown("audio_activity", { detail: `Sustained audio RMS ${rms.toFixed(2)}` });
+            if (loudStreak >= 2) {
+              emitWithCooldown("audio_activity", { detail: `Sustained voice/noise detected (RMS ${rms.toFixed(2)})` }, () => {
+                recordShortClip("audio", "audio_activity", 3500);
+              });
             }
           } else {
             loudStreak = 0;
           }
-        }, 1500);
+        }, 1200);
       }
     } catch { /* ignore unsupported audio context */ }
 
     return () => {
+      cancelled = true;
+      clearTimeout(initCapTimer);
+      clearInterval(periodicTimer);
       clearInterval(vidTimer);
       if (audTimer) clearInterval(audTimer);
-      if (audioCtx) audioCtx.close().catch(() => {});
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
     };
-  }, [consent, onEvent]);
+  }, [consent, onEvent, captureSnapshot, recordShortClip]);
 
   useEffect(() => () => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -177,10 +365,10 @@ export default function MediaMonitor({ onEvent }) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="max-w-2xl">
             <p className="flex items-center gap-1.5 font-semibold text-foreground">
-              <ShieldCheck className="h-4 w-4 text-primary" /> Optional Camera &amp; Microphone Check (Consent Required)
+              <ShieldCheck className="h-4 w-4 text-primary" /> Camera, Face &amp; Microphone Proctoring (Consent Required)
             </p>
             <p className="mt-1 text-muted-foreground">
-              If enabled, your browser checks camera visibility and background audio RMS loudness locally. <strong>No raw video or audio is recorded, stored, or uploaded</strong> — only metadata indicators are sent.
+              Monitors face presence and room audio levels in real time and saves periodic webcam snapshots &amp; flagged video/audio evidence clips securely for HR review.
             </p>
             {error && <p className="mt-1 text-destructive">{error}</p>}
           </div>
@@ -197,17 +385,30 @@ export default function MediaMonitor({ onEvent }) {
     <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card px-4 py-2 text-xs print:hidden" data-testid="media-monitor-active">
       <div className="flex flex-wrap items-center gap-4">
         <span className={`inline-flex items-center gap-1 font-medium ${camOk ? "text-emerald-700" : "text-amber-700"}`}>
-          <Camera className="h-3.5 w-3.5" /> Camera {camOk ? "active (local)" : "inactive"}
+          <Camera className="h-3.5 w-3.5" /> Camera {camOk ? "active" : "inactive"}
         </span>
         <span className={`inline-flex items-center gap-1 font-medium ${micOk ? "text-emerald-700" : "text-amber-700"}`}>
-          <Mic className="h-3.5 w-3.5" /> Microphone {micOk ? "active (local)" : "inactive"}
+          <Mic className="h-3.5 w-3.5" /> Mic {micOk ? "active" : "inactive"}
         </span>
-        <span className="inline-flex items-center gap-1 text-muted-foreground" data-testid="media-cv-mode">
-          <Info className="h-3.5 w-3.5" />
-          {cvMode === "native_face_detector"
-            ? "Face check: browser FaceDetector + luminance + audio RMS (no recording)"
-            : "Heuristic mode: luminance + audio RMS (browser FaceDetector unavailable; no recording)"}
+        <span className={`inline-flex items-center gap-1 font-medium ${faceState === "ok" ? "text-emerald-700" : "text-amber-700"}`} data-testid="media-cv-mode">
+          {faceState === "ok" ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertTriangle className="h-3.5 w-3.5" />}
+          {faceState === "missing"
+            ? "Alert: No face detected"
+            : faceState === "multiple"
+              ? "Alert: Multiple faces detected"
+              : faceState === "obscured"
+                ? "Alert: Camera covered/dark"
+                : cvMode === "faceapi_ready"
+                  ? "Face detection active"
+                  : cvMode === "native_face_detector"
+                    ? "Browser FaceDetector active"
+                    : "Heuristic cam & audio active"}
         </span>
+        {sessionId && (
+          <span className="text-muted-foreground" data-testid="media-saved-count">
+            Saved clips/frames: <strong>{savedCount}</strong>
+          </span>
+        )}
       </div>
       <video ref={videoRef} autoPlay muted playsInline className="h-10 w-14 rounded border object-cover" />
     </div>

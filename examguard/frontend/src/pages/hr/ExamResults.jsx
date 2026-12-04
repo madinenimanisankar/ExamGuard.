@@ -21,6 +21,7 @@ export default function ExamResults() {
   const [search, setSearch] = useState("");
   const debouncedSearch = useDebouncedValue(search, 300);
   const [detail, setDetail] = useState(null);
+  const [detailMedia, setDetailMedia] = useState([]);
   const [downloading, setDownloading] = useState(false);
   const [scoringSub, setScoringSub] = useState(null); // { id, marks, value, feedback }
   const [savingScore, setSavingScore] = useState(false);
@@ -41,8 +42,13 @@ export default function ExamResults() {
 
   const openSession = async (sessionId) => {
     try {
-      const { data } = await http.get(`/results/sessions/${sessionId}`);
-      setDetail(data);
+      const [resDetail, resMedia] = await Promise.allSettled([
+        http.get(`/results/sessions/${sessionId}`),
+        http.get(`/security/sessions/${sessionId}/media`),
+      ]);
+      if (resDetail.status === "fulfilled") setDetail(resDetail.value.data);
+      else throw resDetail.reason;
+      setDetailMedia(resMedia.status === "fulfilled" ? (resMedia.value.data.media || []) : []);
     } catch (e) {
       toast.error(apiError(e));
     }
@@ -302,11 +308,31 @@ export default function ExamResults() {
         </>
       )}
 
-      <Dialog open={!!detail} onOpenChange={(v) => !v && setDetail(null)}>
+      <Dialog open={!!detail} onOpenChange={(v) => { if (!v) { setDetail(null); setDetailMedia([]); } }}>
         <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
           <DialogHeader><DialogTitle data-testid="session-detail-title">Attempt — {detail?.candidate?.email}</DialogTitle></DialogHeader>
           {detail && (
             <div className="space-y-4" data-testid="session-detail">
+              {detailMedia.length > 0 && (
+                <div className="rounded-lg border p-3" data-testid="result-session-media">
+                  <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Saved camera, video &amp; audio captures ({detailMedia.length})
+                  </p>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {detailMedia.map((m) => (
+                      <div key={m._id} className="rounded border p-2 text-xs">
+                        <div className="mb-1 flex justify-between text-[11px] text-muted-foreground">
+                          <span className="font-semibold uppercase text-foreground">{m.kind} · {m.trigger}</span>
+                          <span>{new Date(m.capturedAt).toLocaleTimeString()}</span>
+                        </div>
+                        {m.kind === "snapshot" && <img src={m.dataUrl} alt={`Capture ${m.trigger}`} className="h-32 w-full rounded object-cover" />}
+                        {m.kind === "video" && <video src={m.dataUrl} controls className="h-32 w-full rounded bg-black" />}
+                        {m.kind === "audio" && <audio src={m.dataUrl} controls className="w-full" />}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               {detail.submissions.length === 0 && <p className="text-sm text-muted-foreground">No answers were saved for this session.</p>}
               {detail.submissions.map((s) => (
                 <div key={s.id} className="rounded-lg border p-4" data-testid={`submission-${s.id}`}>

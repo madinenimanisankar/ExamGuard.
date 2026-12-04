@@ -93,7 +93,6 @@ router.post('/exams/:examId/invitations/:id/resend', invitations.resend);
 router.post('/exams/:examId/invitations/:id/revoke', invitations.revoke);
 
 // ---- HR: security monitoring ----
-router.post('/exams/:examId/security/simulate', security.simulate);
 // Layer A/C: candidate browser events
 router.post('/security/events', requireAuth, requireRole('candidate'), eventLimiter, security.postEvent);
 router.post('/security/events/batch', requireAuth, requireRole('candidate'), eventLimiter, security.postBatch);
@@ -103,6 +102,7 @@ router.get('/security/alerts/:id', requireAuth, requireHr, security.alertDetail)
 router.post('/security/alerts/:id/review', requireAuth, requireHr, security.review);
 router.get('/security/sessions', requireAuth, requireHr, security.sessions);
 router.get('/security/sessions/:sessionId/events', requireAuth, requireHr, security.sessionEvents);
+router.get('/security/sessions/:sessionId/media', requireAuth, requireHr, security.sessionMedia);
 
 // ---- Results ----
 router.get('/results/exams/:examId', requireAuth, requireHr, scopedExam, results.forExam);
@@ -117,6 +117,7 @@ router.get('/attempts/session/:id', requireAuth, requireRole('candidate'), attem
 router.get('/attempts/session/:id/agent-status', requireAuth, requireRole('candidate'), attempts.agentStatus);
 router.post('/attempts/session/:id/agent-token', requireAuth, requireRole('candidate'), attempts.agentToken);
 router.put('/attempts/session/:id/answers', requireAuth, requireRole('candidate'), attempts.saveAnswer);
+router.post('/attempts/session/:id/media', requireAuth, requireRole('candidate'), attempts.saveMedia);
 router.post('/attempts/session/:id/next-section', requireAuth, requireRole('candidate'), attempts.nextSection);
 router.post('/attempts/session/:id/submit', requireAuth, requireRole('candidate'), attempts.submit);
 router.get('/attempts/my', requireAuth, requireRole('candidate'), attempts.myRegistrations);

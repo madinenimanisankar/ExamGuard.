@@ -10,7 +10,7 @@ import "prismjs/themes/prism-tomorrow.css";
 import http, { apiError, BACKEND_URL } from "@/utils/api";
 import MediaMonitor from "@/components/MediaMonitor";
 import { Button } from "@/components/ui/button";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { ChevronLeft, ChevronRight, Loader2, Maximize2, WifiOff, ShieldAlert, Lock, ShieldCheck, Copy, PlugZap, RefreshCw } from "lucide-react";
 
 function getOrCreateClientLockId(examId) {
@@ -76,11 +76,12 @@ export default function ExamRunner() {
   const [sectionEndsAt, setSectionEndsAt] = useState(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
   const [advancingSection, setAdvancingSection] = useState(false);
   const [offline, setOffline] = useState(() => typeof navigator !== "undefined" && !navigator.onLine);
   const [needsFullscreen, setNeedsFullscreen] = useState(false);
   const [fsError, setFsError] = useState("");
-  const [agentRequired, setAgentRequired] = useState(true);
+  const [agentRequired, setAgentRequired] = useState(false);
   const [agentStatus, setAgentStatus] = useState("not_connected");
   const [agentToken, setAgentToken] = useState("");
   const [pairingBusy, setPairingBusy] = useState(false);
@@ -118,7 +119,8 @@ export default function ExamRunner() {
     if (type !== "heartbeat" && lastSentRef.current[type] && now - lastSentRef.current[type] < 3000) return;
     lastSentRef.current[type] = now;
 
-    if (type === "heartbeat" || immediate) {
+    const isUrgentMedia = ["face_missing", "multiple_faces", "camera_obscured", "camera_lost", "audio_activity"].includes(type);
+    if (type === "heartbeat" || immediate || isUrgentMedia) {
       http.post("/security/events", { sessionId: session.id, type, meta, occurredAt: new Date(now).toISOString() }, { headers: clientHeaders }).catch(() => {});
       return;
     }
@@ -169,7 +171,7 @@ export default function ExamRunner() {
         setSecRemaining(new Date(data.session.sectionEndsAt).getTime() - (Date.now() - offsetRef.current));
       }
       setNeedsFullscreen(Boolean(data.exam?.monitoring?.fullscreenRequired) && !document.fullscreenElement);
-      setAgentRequired(data.exam?.monitoring?.agentRequired !== false);
+      setAgentRequired(Boolean(data.exam?.monitoring?.agentRequired));
       setAgentStatus(data.session?.agentStatus || "not_connected");
       setAgentToken(data.agentPairingToken || "");
       setLoaded(true);
@@ -182,19 +184,34 @@ export default function ExamRunner() {
   const submit = useCallback(async () => {
     if (!session || submitting) return;
     setSubmitting(true);
+    setSubmitError("");
     flushEventQueue();
-    await flushDirty();
-    if (inflightSavesRef.current.size > 0) {
-      await Promise.allSettled([...inflightSavesRef.current]);
-    }
     try {
+      await Promise.race([
+        (async () => {
+          await flushDirty();
+          if (inflightSavesRef.current.size > 0) {
+            await Promise.allSettled([...inflightSavesRef.current]);
+          }
+        })(),
+        new Promise((resolve) => setTimeout(resolve, 3500)),
+      ]);
       const { data } = await http.post(`/attempts/session/${session.id}/submit`, {}, { headers: clientHeaders });
+      setConfirmOpen(false);
       navigate("/candidate/submitted", { state: { summary: data.summary, examTitle: exam?.title } });
     } catch (e) {
-      toast.error(apiError(e));
+      const msg = apiError(e);
+      if (e?.response?.status === 409) {
+        toast.info(msg);
+        setConfirmOpen(false);
+        navigate("/candidate/submitted", { state: { summary: { questions: questions.length, pendingReview: 0 }, examTitle: exam?.title } });
+        return;
+      }
+      setSubmitError(msg);
+      toast.error(msg);
       setSubmitting(false);
     }
-  }, [session, submitting, flushEventQueue, flushDirty, clientHeaders, navigate, exam?.title]);
+  }, [session, submitting, flushEventQueue, flushDirty, clientHeaders, navigate, exam?.title, questions.length]);
 
   const advanceSection = useCallback(async () => {
     if (!session || advancingSection) return;
@@ -219,7 +236,7 @@ export default function ExamRunner() {
     if (!session) return;
     try {
       const { data } = await http.get(`/attempts/session/${session.id}/agent-status`, { headers: clientHeaders });
-      setAgentRequired(data.agentRequired !== false);
+      setAgentRequired(Boolean(data.agentRequired));
       setAgentStatus(data.agentStatus || "not_connected");
       if (data.agentStatus === "active") setAgentError("");
     } catch { /* ignore transient poll errors */ }
@@ -441,7 +458,7 @@ export default function ExamRunner() {
 
   return (
     <div className="min-h-screen bg-background" data-testid="exam-runner">
-      <header className="sticky top-0 z-30 border-b bg-background/95 backdrop-blur">
+      <header className="sticky top-0 z-40 border-b bg-background/95 backdrop-blur">
         <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
           <div className="min-w-0">
             <p className="truncate font-display font-bold" data-testid="runner-exam-title">{exam.title}</p>
@@ -554,7 +571,7 @@ export default function ExamRunner() {
       )}
 
       <div className="mx-auto max-w-5xl px-4 pt-4">
-        <MediaMonitor onEvent={report} />
+        <MediaMonitor sessionId={session.id} onEvent={report} />
       </div>
 
       <div className="mx-auto grid max-w-5xl gap-6 px-4 py-6 lg:grid-cols-[1fr_220px]">
@@ -670,13 +687,24 @@ export default function ExamRunner() {
         />
       </div>
 
-      <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+      <AlertDialog open={confirmOpen} onOpenChange={(v) => { if (!submitting) { setConfirmOpen(v); setSubmitError(""); } }}>
         <AlertDialogContent>
-          <AlertDialogHeader><AlertDialogTitle data-testid="submit-confirm-title">Submit your examination?</AlertDialogTitle>
-            <AlertDialogDescription>You have answered {answeredCount} of {questions.length} questions. Submission is final — you cannot return.</AlertDialogDescription></AlertDialogHeader>
+          <AlertDialogHeader>
+            <AlertDialogTitle data-testid="submit-confirm-title">Submit your examination?</AlertDialogTitle>
+            <AlertDialogDescription>
+              You have answered {answeredCount} of {questions.length} questions. Submission is final — you cannot return.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {submitError && (
+            <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive" data-testid="submit-error-banner">
+              {submitError}
+            </p>
+          )}
           <AlertDialogFooter>
-            <AlertDialogCancel data-testid="submit-cancel-button">Keep working</AlertDialogCancel>
-            <AlertDialogAction onClick={submit} disabled={submitting} data-testid="submit-confirm-button">{submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : "Submit now"}</AlertDialogAction>
+            <AlertDialogCancel disabled={submitting} data-testid="submit-cancel-button">Keep working</AlertDialogCancel>
+            <Button type="button" onClick={submit} disabled={submitting} data-testid="submit-confirm-button" className="gap-2">
+              {submitting ? <><Loader2 className="h-4 w-4 animate-spin" /> Submitting…</> : "Submit now"}
+            </Button>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

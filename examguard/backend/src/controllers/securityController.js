@@ -3,6 +3,7 @@ const Exam = require('../models/Exam');
 const User = require('../models/User');
 const SecurityEvent = require('../models/SecurityEvent');
 const SecurityAlert = require('../models/SecurityAlert');
+const MediaCapture = require('../models/MediaCapture');
 const engine = require('../services/securityEngine');
 const securityBus = require('../services/securityBus');
 const eventQueue = require('../services/eventQueue');
@@ -126,33 +127,7 @@ exports.postBatch = asyncHandler(async (req, res) => {
   res.status(202).json({ ok: true, accepted: accepted.length, queued: accepted.length > 0 });
 });
 
-// HR demo simulator: injects a clearly-labeled SIMULATED device-level event immediately.
-exports.simulate = asyncHandler(async (req, res) => {
-  const exam = req.exam;
-  if (!exam.monitoring?.simulatorEnabled) throw new HttpError(403, 'Simulation mode is disabled for this examination');
-  const { type, sessionId } = req.body || {};
-  if (!engine.SIMULATION_TYPES.includes(type)) throw new HttpError(400, 'Simulatable event types: prohibited_app, remote_desktop, screen_share');
-  let session;
-  if (sessionId) {
-    session = await ExamSession.findById(sessionId).select('_id examId candidateId status riskScore peakRiskScore alertsCount').lean();
-    if (!session || String(session.examId) !== String(exam._id)) throw new HttpError(404, 'Exam session not found for this examination');
-  } else {
-    session = await ExamSession.findOne({ examId: exam._id, status: 'active' }).sort({ startedAt: -1 }).select('_id examId candidateId status riskScore peakRiskScore alertsCount').lean();
-    if (!session) throw new HttpError(404, 'No active exam session — a candidate must be taking the exam first');
-  }
-  const result = await engine.processSecurityEvent({
-    exam, session, type, source: 'simulation',
-    meta: { processName: String(req.body?.processName || 'demo-process'), simulated: true },
-    occurredAt: new Date(),
-  });
-  logAuditAsync(req, 'security.simulate', { targetType: 'session', targetId: session._id, meta: { type } });
-  res.json({
-    message: 'SIMULATED event recorded (demo data, not a real device observation)',
-    riskScore: result.riskScore,
-    level: result.level,
-    alert: result.alert,
-  });
-});
+// Device simulation endpoint retired; monitoring relies on genuine browser, media, and agent signals.
 
 exports.alerts = asyncHandler(async (req, res) => {
   const filter = { companyId: req.user.companyId };
@@ -260,6 +235,19 @@ exports.sessionEvents = asyncHandler(async (req, res) => {
     .select('_id type source occurredAt meta')
     .lean();
   res.json({ events });
+});
+
+exports.sessionMedia = asyncHandler(async (req, res) => {
+  const session = await ExamSession.findById(req.params.sessionId).select('_id examId').lean();
+  if (!session) throw new HttpError(404, 'Session not found');
+  const exam = await Exam.findOne({ _id: session.examId, companyId: req.user.companyId }).select('_id').lean();
+  if (!exam) throw new HttpError(404, 'Session not found');
+  const media = await MediaCapture.find({ sessionId: session._id })
+    .sort({ capturedAt: -1 })
+    .limit(40)
+    .select('_id kind mimeType trigger dataUrl capturedAt')
+    .lean();
+  res.json({ media });
 });
 
 // Real-time Server-Sent Events (SSE) stream for HR monitors and alerts consoles.

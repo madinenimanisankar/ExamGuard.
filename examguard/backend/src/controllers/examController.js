@@ -216,6 +216,7 @@ exports.updateMonitoring = asyncHandler(async (req, res) => {
   };
   await req.exam.save();
   cache.del(`exam:${req.exam._id}`);
+  cache.del(`exam:pub:${req.exam._id}`);
   logAuditAsync(req, 'exam.monitoring.update', { targetType: 'exam', targetId: req.exam._id });
   res.json({ exam: req.exam });
 });

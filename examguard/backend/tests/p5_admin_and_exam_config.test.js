@@ -12,10 +12,12 @@ const ExamSession = require('../src/models/ExamSession');
 const Submission = require('../src/models/Submission');
 const SecurityAlert = require('../src/models/SecurityAlert');
 const SecurityEvent = require('../src/models/SecurityEvent');
+const MediaCapture = require('../src/models/MediaCapture');
 const LoginAttempt = require('../src/models/LoginAttempt');
 const AuditLog = require('../src/models/AuditLog');
 const examController = require('../src/controllers/examController');
 const resultController = require('../src/controllers/resultController');
+const securityEngine = require('../src/services/securityEngine');
 const { signAccessToken } = require('../src/middleware/auth');
 const cache = require('../src/utils/cache');
 
@@ -266,5 +268,84 @@ describe('Phase 2–8 Comprehensive Verification (ExamConfig, Auth Lockout, Admi
     expect(out.summary.incidentDistribution).toEqual([{ category: 'focus', count: 1 }]);
     expect(out.summary.questionAnalytics).toHaveLength(1);
     expect(out.summary.questionAnalytics[0].avgScore).toBe(5);
+  });
+
+  test('face_missing, multiple_faces, and audio_activity trigger SecurityAlerts cleanly', async () => {
+    const now = new Date();
+    jest.spyOn(SecurityEvent, 'insertMany').mockResolvedValue([
+      { _id: 'e1', type: 'multiple_faces', source: 'browser', occurredAt: now, meta: {} },
+    ]);
+    jest.spyOn(SecurityEvent, 'find').mockReturnValue({
+      select: () => ({
+        sort: () => ({
+          limit: () => ({
+            lean: async () => [{ _id: 'e1', type: 'multiple_faces', source: 'browser', occurredAt: now, meta: {} }],
+          }),
+        }),
+      }),
+    });
+    jest.spyOn(SecurityAlert, 'findOne').mockResolvedValue(null);
+    const createAlertSpy = jest.spyOn(SecurityAlert, 'create').mockImplementation(async (doc) => ({ _id: 'al-mf', ...doc }));
+    jest.spyOn(ExamSession, 'updateOne').mockResolvedValue({});
+
+    const res = await securityEngine.processSecurityEvent({
+      exam: { _id: 'ex1', companyId: 'c1', monitoring: {} },
+      session: { _id: 's1', candidateId: 'u1', riskScore: 0, peakRiskScore: 0, alertsCount: 0 },
+      type: 'multiple_faces',
+      source: 'browser',
+      occurredAt: now,
+    });
+    expect(res.riskScore).toBe(45);
+    expect(res.level).toBe('medium');
+    expect(createAlertSpy).toHaveBeenCalled();
+  });
+
+  test('candidate session media capture save & HR sessionMedia retrieval enforce scoping', async () => {
+    const candId = '507f1f77bcf86cd799439021';
+    const hrId = '507f1f77bcf86cd799439022';
+    const companyId = '507f1f77bcf86cd799439033';
+    const candToken = signAccessToken({ _id: candId, role: 'candidate', tokenVersion: 0 });
+    const hrToken = signAccessToken({ _id: hrId, role: 'hr', tokenVersion: 0 });
+
+    jest.spyOn(User, 'findById').mockImplementation((id) => ({
+      select: () => ({
+        lean: async () =>
+          String(id) === candId
+            ? { _id: candId, email: 'cand@t.co', role: 'candidate', status: 'active', tokenVersion: 0 }
+            : { _id: hrId, email: 'hr@t.co', role: 'hr', companyId, status: 'active', tokenVersion: 0 },
+      }),
+    }));
+
+    jest.spyOn(ExamSession, 'findById').mockImplementation((id) => {
+      const doc = { _id: id, examId: 'ex1', candidateId: candId, status: 'active' };
+      return Object.assign(Promise.resolve(doc), { select: () => ({ lean: async () => doc }) });
+    });
+    jest.spyOn(Exam, 'findById').mockReturnValue({ select: () => ({ lean: async () => ({ _id: 'ex1', companyId }) }) });
+    jest.spyOn(Exam, 'findOne').mockReturnValue({ select: () => ({ lean: async () => ({ _id: 'ex1', companyId }) }) });
+    jest.spyOn(MediaCapture, 'countDocuments').mockResolvedValue(0);
+    const createMediaSpy = jest.spyOn(MediaCapture, 'create').mockResolvedValue({ _id: 'm1', kind: 'snapshot', capturedAt: new Date() });
+
+    const saveRes = await request(app)
+      .post('/api/attempts/session/sess1/media')
+      .set('Authorization', `Bearer ${candToken}`)
+      .send({ kind: 'snapshot', mimeType: 'image/jpeg', trigger: 'face_missing', dataUrl: 'data:image/jpeg;base64,AAAA' });
+    expect(saveRes.status).toBe(201);
+    expect(createMediaSpy).toHaveBeenCalled();
+
+    jest.spyOn(MediaCapture, 'find').mockReturnValue({
+      sort: () => ({
+        limit: () => ({
+          select: () => ({
+            lean: async () => [{ _id: 'm1', kind: 'snapshot', trigger: 'face_missing', dataUrl: 'data:image/jpeg;base64,AAAA' }],
+          }),
+        }),
+      }),
+    });
+    const hrRes = await request(app)
+      .get('/api/security/sessions/sess1/media')
+      .set('Authorization', `Bearer ${hrToken}`);
+    expect(hrRes.status).toBe(200);
+    expect(hrRes.body.media).toHaveLength(1);
+    expect(hrRes.body.media[0].trigger).toBe('face_missing');
   });
 });

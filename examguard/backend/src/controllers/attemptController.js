@@ -3,6 +3,7 @@ const Exam = require('../models/Exam');
 const Question = require('../models/Question');
 const Registration = require('../models/Registration');
 const Submission = require('../models/Submission');
+const MediaCapture = require('../models/MediaCapture');
 const evaluator = require('../services/evaluator');
 const securityEngine = require('../services/securityEngine');
 const { finalizeSessionSubmissions } = require('../services/sessionSweeper');
@@ -14,7 +15,7 @@ const SUBMIT_GRACE_SECONDS = 60;
 const AGENT_STALE_MS = 35000;
 
 async function resolveAgentState(exam, session, now = new Date()) {
-  const agentRequired = exam?.monitoring?.agentRequired !== false;
+  const agentRequired = Boolean(exam?.monitoring?.agentRequired);
   let status = session.agentStatus || 'not_connected';
   if (status === 'active') {
     const lastMs = session.agentLastSeenAt ? new Date(session.agentLastSeenAt).getTime() : 0;
@@ -326,6 +327,39 @@ exports.nextSection = asyncHandler(async (req, res) => {
   await session.save();
   const sectionEndsAt = computeSectionDeadline(exam, session);
   res.json({ currentSection: next, sectionEndsAt, serverNow: now });
+});
+
+exports.saveMedia = asyncHandler(async (req, res) => {
+  const session = await loadOwnSession(req);
+  if (session.status !== 'active') throw new HttpError(409, 'This exam session is no longer active');
+  const { kind, mimeType, trigger, dataUrl, capturedAt } = req.body || {};
+  if (!['snapshot', 'video', 'audio'].includes(kind)) throw new HttpError(400, 'Invalid media capture kind');
+  const raw = String(dataUrl || '');
+  if (!raw.startsWith('data:') || raw.length > 750000) {
+    throw new HttpError(400, 'Media payload must be a valid data URL under 750KB');
+  }
+  const exam = await Exam.findById(session.examId).select('_id companyId').lean();
+  if (!exam) throw new HttpError(404, 'Examination not found');
+
+  const count = await MediaCapture.countDocuments({ sessionId: session._id });
+  if (count >= 40) {
+    const oldest = await MediaCapture.findOne({ sessionId: session._id }).sort({ capturedAt: 1 }).select('_id').lean();
+    if (oldest) await MediaCapture.deleteOne({ _id: oldest._id });
+  }
+
+  const doc = await MediaCapture.create({
+    examId: exam._id,
+    companyId: exam.companyId,
+    sessionId: session._id,
+    candidateId: req.user._id,
+    kind,
+    mimeType: String(mimeType || (kind === 'snapshot' ? 'image/jpeg' : 'video/webm')).slice(0, 80),
+    trigger: String(trigger || 'periodic').slice(0, 60),
+    dataUrl: raw,
+    capturedAt: capturedAt ? new Date(capturedAt) : new Date(),
+  });
+
+  res.status(201).json({ ok: true, id: doc._id, kind: doc.kind, capturedAt: doc.capturedAt });
 });
 
 exports.submit = asyncHandler(async (req, res) => {

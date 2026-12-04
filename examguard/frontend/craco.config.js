@@ -120,6 +120,23 @@ let webpackConfig = {
     },
     configure: (webpackConfig) => {
 
+      webpackConfig.ignoreWarnings = [
+        ...(webpackConfig.ignoreWarnings || []),
+        /Critical dependency: require function is used in a way in which dependencies cannot be statically extracted/,
+      ];
+
+      // Node polyfill fallbacks for browser ML libs (face-api / tfjs)
+      webpackConfig.resolve = {
+        ...webpackConfig.resolve,
+        fallback: {
+          ...(webpackConfig.resolve?.fallback || {}),
+          fs: false,
+          path: false,
+          os: false,
+          crypto: false,
+        },
+      };
+
       // Add ignored patterns to reduce watched directories
         webpackConfig.watchOptions = {
           ...webpackConfig.watchOptions,

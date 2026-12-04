@@ -65,7 +65,7 @@ async function main() {
       negativeMarking: { enabled: true, defaultNegative: 1 },
       questionTypes: ['mcq', 'coding', 'descriptive', 'aptitude'],
       sections: [{ name: 'Fundamentals', timeLimitMinutes: 10 }, { name: 'Coding & Writing', timeLimitMinutes: 20 }],
-      monitoring: { fullscreenRequired: false, simulatorEnabled: true },
+      monitoring: { fullscreenRequired: false, agentRequired: false, simulatorEnabled: false },
       resultVisibility: 'manual',
       status: 'published',
     });

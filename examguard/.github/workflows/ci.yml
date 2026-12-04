@@ -2,7 +2,7 @@ name: ExamGuard CI
 
 on:
   push:
-    branches: [main, examguard-backlog-fixes]
+    branches: [main, examguard-backlog-fixes, examguard-completion]
   pull_request:
     branches: [main]
 
@@ -37,6 +37,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci --legacy-peer-deps
+      - run: npx eslint src
       - run: CI=true npm test -- --watchAll=false
       - run: CI=false npm run build
 

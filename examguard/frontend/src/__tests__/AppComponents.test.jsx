@@ -278,34 +278,80 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
     expect(screen.getByTestId("media-monitor-declined")).toBeInTheDocument();
   });
 
-  test("ExamRunner blocks with Desktop Companion Agent gate until agent connects", async () => {
+  test("ExamRunner blocks with Desktop Companion Agent gate when agentRequired=true and allows direct submission when agentRequired=false", async () => {
     useAuth.mockReturnValue({
       user: { id: "c1", email: "cand@test.com", role: "candidate" },
       company: null,
       setUser: jest.fn(),
       setCompany: jest.fn(),
     });
-    http.post.mockResolvedValue({
-      data: {
-        session: {
-          id: "sess-a1",
-          startedAt: new Date().toISOString(),
-          endsAt: new Date(Date.now() + 1800000).toISOString(),
-          status: "active",
-          agentStatus: "not_connected",
-        },
-        agentPairingToken: "agent-jwt-demo-token",
-        serverNow: new Date().toISOString(),
-        exam: {
-          id: "ex1",
-          title: "Proctored Assessment",
-          durationMinutes: 30,
-          sections: [],
-          monitoring: { fullscreenRequired: false, agentRequired: true },
-        },
-        questions: [{ id: "q1", type: "mcq", text: "Test question?", marks: 5, options: ["A", "B"], order: 0 }],
-        answers: {},
-      },
+    http.post.mockImplementation((url) => {
+      if (url.includes("/start")) {
+        return Promise.resolve({
+          data: {
+            session: {
+              id: "sess-a1",
+              startedAt: new Date().toISOString(),
+              endsAt: new Date(Date.now() + 1800000).toISOString(),
+              status: "active",
+              agentStatus: "not_connected",
+            },
+            agentPairingToken: "agent-jwt-demo-token",
+            serverNow: new Date().toISOString(),
+            exam: {
+              id: "ex1",
+              title: "Proctored Assessment",
+              durationMinutes: 30,
+              sections: [],
+              monitoring: { fullscreenRequired: false, agentRequired: true },
+            },
+            questions: [{ id: "q1", type: "mcq", text: "Test question?", marks: 5, options: ["A", "B"], order: 0 }],
+            answers: {},
+          },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <ExamRunner />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByTestId("agent-gate-overlay")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-auto-connect-button")).toBeInTheDocument();
+    unmount();
+
+    // Default exam (agentRequired: false): opens directly and Submit button works cleanly
+    http.post.mockImplementation((url) => {
+      if (url.includes("/start")) {
+        return Promise.resolve({
+          data: {
+            session: {
+              id: "sess-a2",
+              startedAt: new Date().toISOString(),
+              endsAt: new Date(Date.now() + 1800000).toISOString(),
+              status: "active",
+              agentStatus: "not_connected",
+            },
+            serverNow: new Date().toISOString(),
+            exam: {
+              id: "ex1",
+              title: "Open Browser Assessment",
+              durationMinutes: 30,
+              sections: [],
+              monitoring: { fullscreenRequired: false, agentRequired: false },
+            },
+            questions: [{ id: "q1", type: "mcq", text: "What is 2+2?", marks: 5, options: ["3", "4"], order: 0 }],
+            answers: {},
+          },
+        });
+      }
+      if (url.includes("/submit")) {
+        return Promise.resolve({ data: { message: "Submitted", summary: { autoScore: 5, pendingReview: 0, questions: 1 } } });
+      }
+      return Promise.resolve({ data: {} });
     });
 
     render(
@@ -314,8 +360,17 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
       </MemoryRouter>
     );
 
-    expect(await screen.findByTestId("agent-gate-overlay")).toBeInTheDocument();
-    expect(screen.getByTestId("agent-auto-connect-button")).toBeInTheDocument();
-    expect(screen.getByTestId("agent-token-preview")).toHaveTextContent("agent-jwt-demo-token");
+    expect(await screen.findByTestId("runner-question-text")).toHaveTextContent("What is 2+2?");
+    expect(screen.queryByTestId("agent-gate-overlay")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("submit-exam-button"));
+    expect(await screen.findByTestId("submit-confirm-button")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("submit-confirm-button"));
+    await waitFor(() => {
+      expect(http.post).toHaveBeenCalledWith(
+        "/attempts/session/sess-a2/submit",
+        {},
+        expect.objectContaining({ headers: expect.any(Object) })
+      );
+    });
   });
 });

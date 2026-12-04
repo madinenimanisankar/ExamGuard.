@@ -184,8 +184,7 @@ export default function AlertsConsole() {
           </div>
           <p className="font-display text-base font-bold text-slate-900">No alerts match this filter</p>
           <p className="max-w-md text-sm text-slate-500">
-            Alerts appear when the rule engine's thresholds are crossed. Use the demo simulator on an exam's Monitor
-            page to try the workflow.
+            Alerts appear automatically when browser monitoring, webcam face/audio checks, or Companion Agent rules cross risk thresholds.
           </p>
         </div>
       ) : (
