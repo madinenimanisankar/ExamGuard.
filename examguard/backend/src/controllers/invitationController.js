@@ -183,6 +183,7 @@ exports.lookup = asyncHandler(async (req, res) => {
       monitoring: {
         fullscreenRequired: Boolean(exam.monitoring?.fullscreenRequired),
         agentRequired: Boolean(exam.monitoring?.agentRequired),
+        mediaRequired: exam.monitoring?.mediaRequired !== false,
       },
       status: exam.status,
     },

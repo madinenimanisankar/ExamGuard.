@@ -23,9 +23,10 @@ async function probeLocalAgentHealth() {
 }
 
 function PreExamChecks({ exam, reg, onReady }) {
+  const mediaRequired = exam.monitoring?.mediaRequired !== false;
   const [checks, setChecks] = useState([
-    { id: "camera", label: "Camera check (optional readiness)", description: "Test webcam permissions before timer starts", status: "pending", required: false },
-    { id: "microphone", label: "Microphone check (optional readiness)", description: "Test microphone permissions before timer starts", status: "pending", required: false },
+    { id: "camera", label: "Camera check", description: "Verify webcam access before timer starts", status: "pending", required: mediaRequired },
+    { id: "microphone", label: "Microphone (Audio/Voice) check", description: "Verify microphone audio access before timer starts", status: "pending", required: mediaRequired },
     { id: "agent", label: "Desktop Companion Agent", description: "Checks whether the local OS monitor is listening", status: "pending", required: Boolean(exam.monitoring?.agentRequired) },
     { id: "fullscreen", label: "Fullscreen support", description: "Verify browser fullscreen capability", status: "pending", required: Boolean(exam.monitoring?.fullscreenRequired) },
   ]);
@@ -36,8 +37,8 @@ function PreExamChecks({ exam, reg, onReady }) {
   const runChecks = useCallback(async () => {
     setRunning(true);
     const next = [
-      { id: "camera", label: "Camera check (optional readiness)", description: "Test webcam permissions before timer starts", status: "checking", required: false },
-      { id: "microphone", label: "Microphone check (optional readiness)", description: "Test microphone permissions before timer starts", status: "pending", required: false },
+      { id: "camera", label: "Camera check", description: "Verify webcam access before timer starts", status: "checking", required: mediaRequired },
+      { id: "microphone", label: "Microphone (Audio/Voice) check", description: "Verify microphone audio access before timer starts", status: "pending", required: mediaRequired },
       { id: "agent", label: "Desktop Companion Agent", description: "Checks whether the local OS monitor is listening", status: "pending", required: agentRequired },
       { id: "fullscreen", label: "Fullscreen support", description: "Verify browser fullscreen capability", status: "pending", required: Boolean(exam.monitoring?.fullscreenRequired) },
     ];
@@ -49,7 +50,9 @@ function PreExamChecks({ exam, reg, onReady }) {
         s.getTracks().forEach((t) => t.stop());
         next[0] = { ...next[0], status: "passed" };
       } catch {
-        next[0] = { ...next[0], status: "optional_skipped", error: "Camera not granted (optional)" };
+        next[0] = mediaRequired
+          ? { ...next[0], status: "failed", error: "Camera access required before exam questions appear" }
+          : { ...next[0], status: "optional_skipped", error: "Camera not granted (optional)" };
       }
       setChecks([...next]);
 
@@ -60,11 +63,13 @@ function PreExamChecks({ exam, reg, onReady }) {
         s.getTracks().forEach((t) => t.stop());
         next[1] = { ...next[1], status: "passed" };
       } catch {
-        next[1] = { ...next[1], status: "optional_skipped", error: "Microphone not granted (optional)" };
+        next[1] = mediaRequired
+          ? { ...next[1], status: "failed", error: "Microphone audio/voice access required before exam questions appear" }
+          : { ...next[1], status: "optional_skipped", error: "Microphone not granted (optional)" };
       }
     } else {
-      next[0] = { ...next[0], status: "optional_skipped" };
-      next[1] = { ...next[1], status: "optional_skipped" };
+      next[0] = mediaRequired ? { ...next[0], status: "failed", error: "Camera API unavailable" } : { ...next[0], status: "optional_skipped" };
+      next[1] = mediaRequired ? { ...next[1], status: "failed", error: "Microphone API unavailable" } : { ...next[1], status: "optional_skipped" };
     }
     setChecks([...next]);
 
@@ -90,7 +95,7 @@ function PreExamChecks({ exam, reg, onReady }) {
     }
     setChecks([...next]);
     setRunning(false);
-  }, [agentRequired, exam.monitoring?.fullscreenRequired]);
+  }, [agentRequired, mediaRequired, exam.monitoring?.fullscreenRequired]);
 
   useEffect(() => {
     runChecks();
@@ -200,7 +205,7 @@ export default function ExamInstructions() {
   if (!reg) return <p className="py-16 text-center text-sm text-muted-foreground" data-testid="instructions-loading">Loading…</p>;
 
   const exam = reg.exam;
-  const hasChecks = Boolean(exam.monitoring?.fullscreenRequired || exam.monitoring?.agentRequired);
+  const hasChecks = Boolean(exam.monitoring?.fullscreenRequired || exam.monitoring?.agentRequired || exam.monitoring?.mediaRequired !== false);
 
   return (
     <div className="mx-auto max-w-2xl" data-testid="exam-instructions-page">

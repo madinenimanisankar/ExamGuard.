@@ -18,10 +18,11 @@ function blobToDataUrl(blob) {
 // Consent-based local proctoring monitor + encrypted-origin media evidence saving.
 // Runs offline TinyFaceDetector + faceLandmark68TinyNet (@vladmandic/face-api from /models),
 // luminance check, adaptive Web Audio RMS energy check, and saves periodic snapshots & short WebM clips.
-export default function MediaMonitor({ sessionId, onEvent }) {
+export default function MediaMonitor({ sessionId, onEvent, required = false, onStatusChange }) {
   const [consent, setConsent] = useState("pending"); // pending | granted | declined
   const [camOk, setCamOk] = useState(false);
   const [micOk, setMicOk] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
   const [cvMode, setCvMode] = useState("initializing"); // faceapi_ready | native_face_detector | heuristic_only
   const [faceState, setFaceState] = useState("checking"); // ok | missing | multiple | obscured | away | checking
   const [nudge, setNudge] = useState("");
@@ -145,9 +146,18 @@ export default function MediaMonitor({ sessionId, onEvent }) {
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240 }, audio: true });
+      const videoLive = stream.getVideoTracks().some((t) => t.readyState === "live");
+      const audioLive = stream.getAudioTracks().some((t) => t.readyState === "live");
+      if (required && (!videoLive || !audioLive)) {
+        stream.getTracks().forEach((t) => t.stop());
+        setCamOk(videoLive);
+        setMicOk(audioLive);
+        setError("Both camera video and microphone (audio/voice) access are required before the exam can appear.");
+        return;
+      }
       streamRef.current = stream;
-      setCamOk(stream.getVideoTracks().some((t) => t.readyState === "live"));
-      setMicOk(stream.getAudioTracks().some((t) => t.readyState === "live"));
+      setCamOk(videoLive);
+      setMicOk(audioLive);
       setConsent("granted");
 
       const AC = window.AudioContext || window.webkitAudioContext;
@@ -164,8 +174,18 @@ export default function MediaMonitor({ sessionId, onEvent }) {
           onEvent?.("camera_lost", { detail: "Video track ended" });
         };
       });
+      stream.getAudioTracks().forEach((track) => {
+        track.onended = () => {
+          setMicOk(false);
+          onEvent?.("mic_lost", { detail: "Microphone track ended" });
+        };
+      });
     } catch {
-      setError("Camera or microphone permission was denied. Allow access or continue without media checks.");
+      setError(
+        required
+          ? "Camera and microphone (audio/voice) permissions are required to unlock and view this examination."
+          : "Camera or microphone permission was denied. Allow access or continue without media checks."
+      );
     }
   };
 
@@ -371,6 +391,7 @@ export default function MediaMonitor({ sessionId, onEvent }) {
             sq += v * v;
           }
           const rms = Math.sqrt(sq / (samples.length / 2));
+          setAudioLevel(Math.min(100, Math.round(rms * 400)));
           if (calibrationSamples.length < 3) {
             calibrationSamples.push(rms);
             if (calibrationSamples.length === 3) {
@@ -410,7 +431,16 @@ export default function MediaMonitor({ sessionId, onEvent }) {
     streamRef.current?.getTracks().forEach((t) => t.stop());
   }, []);
 
-  if (consent === "declined") {
+  useEffect(() => {
+    onStatusChange?.({
+      ready: consent === "granted" && camOk && micOk,
+      camOk,
+      micOk,
+      consent,
+    });
+  }, [consent, camOk, micOk, onStatusChange]);
+
+  if (consent === "declined" && !required) {
     return (
       <div className="mb-4 flex items-center justify-between rounded-xl border bg-muted/40 px-4 py-2 text-xs text-muted-foreground print:hidden" data-testid="media-monitor-declined">
         <span className="flex items-center gap-1.5"><VideoOff className="h-3.5 w-3.5" /> Optional camera/microphone monitoring skipped by candidate.</span>
@@ -419,22 +449,26 @@ export default function MediaMonitor({ sessionId, onEvent }) {
     );
   }
 
-  if (consent === "pending") {
+  if (consent === "pending" || (required && consent === "declined")) {
     return (
       <div className="mb-4 rounded-xl border bg-card p-4 text-xs print:hidden" data-testid="media-consent-banner">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="max-w-2xl">
             <p className="flex items-center gap-1.5 font-semibold text-foreground">
-              <ShieldCheck className="h-4 w-4 text-primary" /> Camera, Face &amp; Microphone Proctoring (Consent Required)
+              <ShieldCheck className="h-4 w-4 text-primary" /> Camera, Face &amp; Microphone (Audio/Voice) Proctoring {required ? "(Required to View Exam)" : "(Consent Required)"}
             </p>
             <p className="mt-1 text-muted-foreground">
-              Monitors face presence and room audio levels in real time and saves periodic webcam snapshots &amp; flagged video/audio evidence clips securely for HR review.
+              {required
+                ? "Both camera video and microphone audio/voice must be enabled before questions appear. Monitors face presence and room voice levels for HR review."
+                : "Monitors face presence and room audio levels in real time and saves periodic webcam snapshots & flagged video/audio evidence clips securely for HR review."}
             </p>
-            {error && <p className="mt-1 text-destructive">{error}</p>}
+            {error && <p className="mt-1 text-destructive" data-testid="media-error-message">{error}</p>}
           </div>
           <div className="flex gap-2">
-            <Button size="sm" variant="outline" onClick={() => setConsent("declined")} data-testid="media-skip-button">Continue without</Button>
-            <Button size="sm" onClick={enableMedia} data-testid="media-enable-button">Allow &amp; enable</Button>
+            {!required && (
+              <Button size="sm" variant="outline" onClick={() => setConsent("declined")} data-testid="media-skip-button">Continue without</Button>
+            )}
+            <Button size="sm" onClick={enableMedia} data-testid="media-enable-button">Allow Camera &amp; Mic</Button>
           </div>
         </div>
       </div>
@@ -447,8 +481,13 @@ export default function MediaMonitor({ sessionId, onEvent }) {
         <span className={`inline-flex items-center gap-1 font-medium ${camOk ? "text-emerald-700" : "text-amber-700"}`}>
           <Camera className="h-3.5 w-3.5" /> Camera {camOk ? "active" : "inactive"}
         </span>
-        <span className={`inline-flex items-center gap-1 font-medium ${micOk ? "text-emerald-700" : "text-amber-700"}`}>
-          <Mic className="h-3.5 w-3.5" /> Mic {micOk ? "active" : "inactive"}
+        <span className={`inline-flex items-center gap-1.5 font-medium ${micOk ? "text-emerald-700" : "text-amber-700"}`}>
+          <Mic className="h-3.5 w-3.5" /> Voice/Audio {micOk ? "active" : "inactive"}
+          {micOk && (
+            <span className="inline-block h-1.5 w-10 overflow-hidden rounded-full bg-muted" title={`Voice level ${audioLevel}%`}>
+              <span className="block h-full bg-emerald-500 transition-all" style={{ width: `${Math.max(8, audioLevel)}%` }} />
+            </span>
+          )}
         </span>
         <span className={`inline-flex items-center gap-1 font-medium ${faceState === "ok" ? "text-emerald-700" : "text-amber-700"}`} data-testid="media-cv-mode">
           {faceState === "ok" ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertTriangle className="h-3.5 w-3.5" />}

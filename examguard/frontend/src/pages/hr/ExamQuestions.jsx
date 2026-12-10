@@ -48,7 +48,7 @@ function QuestionForm({ examId, type, question, defaultNegative = 0, sections = 
   const [f, setF] = useState(
     question || {
       text: "", marks: 5, negativeMarks: type === "mcq" || type === "aptitude" ? defaultNegative : 0, section: 0, options: ["", "", "", ""], correctIndex: 0,
-      problem: { statement: "", inputFormat: "", outputFormat: "", constraints: "", examples: [{ input: "", output: "" }], languages: ["javascript"], timeLimitSeconds: 5 },
+      problem: { statement: "", inputFormat: "", outputFormat: "", constraints: "", examples: [{ input: "", output: "" }], languages: ["javascript", "python", "c", "cpp", "java"], timeLimitSeconds: 5 },
       testCases: [{ input: "", output: "" }], modelAnswer: "",
     }
   );

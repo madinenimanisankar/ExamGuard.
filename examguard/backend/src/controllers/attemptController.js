@@ -201,6 +201,7 @@ exports.start = asyncHandler(async (req, res) => {
       monitoring: {
         fullscreenRequired: exam.monitoring?.fullscreenRequired || false,
         agentRequired: agentState.agentRequired,
+        mediaRequired: exam.monitoring?.mediaRequired !== false,
       },
     },
     questions,
@@ -246,6 +247,7 @@ exports.getSession = asyncHandler(async (req, res) => {
       monitoring: {
         fullscreenRequired: exam.monitoring?.fullscreenRequired || false,
         agentRequired: agentState.agentRequired,
+        mediaRequired: exam.monitoring?.mediaRequired !== false,
       },
     },
     questions,
@@ -411,7 +413,19 @@ exports.runCode = asyncHandler(async (req, res) => {
         input: String(ex.input ?? ''),
         output: String(ex.output ?? ''),
       }));
-  if (testCases.length === 0) throw new HttpError(400, 'No example test cases configured for this question');
+  if (testCases.length === 0) {
+    return res.json({
+      ok: false,
+      customRun: false,
+      language: lang,
+      compileStatus: null,
+      passed: 0,
+      total: 0,
+      results: [],
+      error: 'No sample examples configured for this question — use Custom Input to run your code.',
+      sandboxUnavailable: false,
+    });
+  }
 
   const out = await evaluator.runCode({
     language: lang,
@@ -423,6 +437,8 @@ exports.runCode = asyncHandler(async (req, res) => {
   res.json({
     ok: !out.sandboxUnavailable && !out.error,
     customRun: isCustomRun,
+    language: lang,
+    compileStatus: out.compileStatus || null,
     passed: out.passed,
     total: out.total,
     results: (out.results || []).map((r, i) => ({

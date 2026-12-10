@@ -58,6 +58,7 @@ const examSchema = new Schema(
     monitoring: {
       fullscreenRequired: { type: Boolean, default: false },
       agentRequired: { type: Boolean, default: false },
+      mediaRequired: { type: Boolean, default: true },
       simulatorEnabled: { type: Boolean, default: false },
       weights: { type: weightsSchema, default: () => ({}) },
       thresholds: {

@@ -1,140 +1,133 @@
 # ExamGuard
 
-**Smart Online Assessments. Intelligent Security. Trusted Results.**
+**Smart Online Assessments. Transparent Proctoring. Trusted Results.**
 
-ExamGuard is a web-based examination conducting platform for companies and HR teams, with
-configurable security monitoring, a rule-based (explainable) behavioral analysis engine, and a
-human review workflow for suspicious-activity alerts.
+ExamGuard is a full-stack online examination and rule-based proctoring platform for educational institutions, universities, and recruiting teams. It pairs server-authoritative assessments with configurable browser monitoring, consent-based webcam/audio checks, an isolated coding sandbox, live HR proctor intervention, and an OS-level Desktop Companion Agent for detecting remote desktop applications.
 
-Core principle: **detect suspicious behavior, not just suspicious applications.** Technical
-detections are treated as contextual signals — never as automatic proof of misconduct.
-
-> **Honest scope (please read before your demonstration)**
-> - A normal web browser **cannot** reliably enumerate the processes running on a candidate's
->   computer. Browser monitoring (Layer A) records tab visibility, focus and full-screen changes only.
-> - Device-level application monitoring is provided as a **clearly-labeled simulation mode** for
->   development and demos. Simulated events are tagged `SIMULATED DEMO` everywhere they appear.
-> - The coding evaluator runs candidate code in a **short-lived child process** (temp directory,
->   hard timeout, no app credentials). This is basic isolation — **not a hardened sandbox**.
-> - The behavioral engine is **rule-based**, not machine learning. No detection-accuracy claims are
->   made; every alert lists the exact reasons that produced it.
+> **Core principle:** Detect contextual security signals transparently—never treat a single automated signal as proof of misconduct. Every risk score lists the exact rule breakdown for human review.
 
 ---
 
 ## Architecture
 
-```
-┌───────────────────────────┐  REST + SSE  ┌──────────────────────────┐        ┌─────────────┐
-│  React SPA (CRA, lazy)    │ ───────────► │  Express.js REST API     │ ─────► │  MongoDB    │
-│  - HR portal + live SSE   │  JWT cookies │  - auth & RBAC + gzip    │ Mongoose│ users       │
-│  - candidate exam runner  │ ◄─────────── │  - exams/questions       │  pool  │ companies   │
-│  - security alerts console│  httpOnly    │  - invitations/attempts  │        │ exams, ...  │
-└───────────────────────────┘              │  - rule engine (Layer C) │        └─────────────┘
-       Layer A: browser events (batched)   └──────────────────────────┘
-       Layer B: device events (simulated, clearly labeled)      Layer D: configurable rules
+```text
+┌──────────────────────────────┐  REST + SSE  ┌───────────────────────────────┐        ┌──────────────┐
+│  React SPA (CRA + Lazy)      │ ───────────► │  Express.js REST API          │ ─────► │  MongoDB     │
+│  - Admin Governance Console  │  httpOnly    │  - Auth, RBAC & Audit Logs    │ Mongoose│  users, exams│
+│  - HR Portal + Live SSE      │  JWT cookies │  - Exams, QBank & Results     │        │  sessions,   │
+│  - Candidate Exam Runner     │ ◄─────────── │  - Security Rule Engine       │        │  media, logs │
+│  - Face/Head-Pose/Audio CV   │              │  - Docker/Local Code Sandbox  │        └──────────────┘
+└──────────────┬───────────────┘              └──────────────▲────────────────┘                │
+               │                                             │                        ┌────────▼───────┐
+               ▼                                             │                        │  Redis Streams │
+┌──────────────────────────────┐   Signed Agent JWT          │                        │  & SSE Pub/Sub │
+│  Desktop Companion Agent     │ ────────────────────────────┘                        └────────────────┘
+│  (Windows/macOS/Linux)       │   OS Processes, TCP Ports, RDP & Virtual Displays
+└──────────────────────────────┘
 ```
 
-Three roles: **HR** (company), **candidate**, **platform administrator**. Company data is isolated:
-every exam query is scoped to the caller's company; foreign records return 404 (existence is not leaked).
+Three roles: **Platform Admin**, **HR / Exam Administrator**, and **Candidate**. Tenant data is strictly company-scoped (`404` returned on foreign records so existence is never leaked).
 
-## Repository layout
+---
 
-```
+## Key Features
+
+### Examination & Evaluation Engine
+- **Question Types:** MCQ, Aptitude, Descriptive, and Coding (**JavaScript, Python, C, C++, Java**) with custom `stdin` scratch testing.
+- **Authoring & Reuse:** Section-wise backend-enforced timers, negative marking, company **Question Bank**, and **CSV/JSON bulk import**.
+- **Coding Sandbox (`backend/src/services/evaluator.js`):**
+  - **Tier 1 (Docker):** Executes submissions inside isolated containers (`sandbox/Dockerfile`) with `--network=none`, `--read-only`, `--cap-drop=ALL`, CPU/memory/PID caps, and timeouts.
+  - **Tier 2 / Fail-Closed:** Uses `node --permission` + `node:vm` for JavaScript or fails closed to `pending_review` in production when Docker is unavailable.
+
+### Proctoring & Desktop Companion Agent
+- **Browser Signals (Layer A):** Batched tab switches, window focus loss, fullscreen exits, clipboard/restricted shortcut attempts, multi-display detection, network drops, and multi-tab locks.
+- **Consent-Based Webcam & Audio (`frontend/src/components/MediaMonitor.jsx`):** Runs `@vladmandic/face-api` (`tiny_face_detector` + `face_landmark_68_tiny_model`) locally in the browser for face absence, multiple faces, and head-pose away alerts, alongside RMS audio activity monitoring and bounded snapshot/WebM capture (MongoDB or S3/R2 presigned PUT/GET URLs).
+- **OS Desktop Companion Agent (`agent/`):** Scans OS processes (`tasklist` / `ps`), active TCP sockets (`netstat` / `ss` / `lsof`), Windows RDP session flags (`SM_REMOTESESSION`), and virtual display adapters for **Parsec, TightVNC, VNC, AnyDesk, TeamViewer, RustDesk, Chrome Remote Desktop (`remoting_host`), RDP, OBS**, and custom `prohibitedList` items.
+  - Supports standalone self-installing Windows executables (`npm run build:exe`), Inno Setup packaging (`agent/installer/examguard-agent.iss`), `examguard://` deep-link pairing, and built-in download routes (`/api/agent/installer-info`, `/api/agent/download/:platform`).
+- **Live Proctor Intervention (`ExamMonitor.jsx`):** Real-time SSE risk updates, live candidate warning banners, session termination, alert review console (`AlertsConsole.jsx`), and full audit logging.
+
+---
+
+## Repository Layout
+
+```text
 examguard/
-├── backend/                  # Express + Mongoose REST API
-│   ├── server.js             # entry: helmet, CORS, rate limits, routes
-│   └── src/
-│       ├── config/           # env, db connection
-│       ├── models/           # User, Company, Exam, Question, Invitation, Registration,
-│       │                     # ExamSession, Submission, SecurityEvent, SecurityAlert, AuditLog
-│       ├── middleware/       # auth (JWT + roles), error handling
-│       ├── controllers/      # auth, exams, questions, invitations, attempts, security, results, admin
-│       ├── services/         # mailer, evaluator (MCQ + code runner), securityEngine, securityBus (SSE)
-│       ├── utils/            # helpers, TTL cache
-│       └── scripts/seed.js   # idempotent demo data
-├── frontend/                 # React (CRA + Tailwind + shadcn/ui + React.lazy route splitting + SWR cache)
-│   └── src/pages/            # landing, auth, hr/, candidate/, admin
-└── docs/BUILD_STAGES.md      # stage-by-stage build & test guide (Windows commands)
+├── agent/                   # Desktop Companion Agent, OS scanners, self-installer, Inno Setup script
+├── backend/                 # Express API, controllers, models, Redis Streams queue, SSE bus, evaluator
+├── frontend/                # React SPA (Admin, HR, Candidate portals, MediaMonitor CV models)
+├── sandbox/                 # Alpine Docker sandbox for C/C++/Java/Python/Node execution
+├── infra/                   # Nginx load balancer config & S3 CORS policy
+├── e2e/                     # Playwright end-to-end test suite
+├── loadtest/                # Load testing harness & documentation
+├── docs/                    # Stage-by-stage build & architecture docs
+└── docker-compose.yml       # Clustered API + Redis + Nginx stack
 ```
 
-## Quick start (Windows, PowerShell)
+---
 
-Prerequisites: **Node.js 18+**, **MongoDB 6+** running locally (`mongod`), Git.
+## Quick Start (Windows PowerShell)
+
+**Prerequisites:** Node.js 18+, MongoDB 6+ (`mongod`), Git. (Optional: Redis, Docker).
 
 ```powershell
 # 1) Backend
-cd examguard/backend
-copy .env.example .env        # then edit: set JWT_SECRET to 64 random hex chars
+cd backend
+copy .env.example .env       # Set JWT_SECRET (64+ hex chars), MONGO_URL, and email config
 npm install
-npm run seed                  # creates admin, demo companies, exam, candidates
-npm run dev                   # API on http://localhost:5000
-# Or run multi-worker cluster mode:
-# npm run start:cluster
+npm run seed                 # Creates admin, demo companies, exam, and candidate
+npm run dev                  # API on http://localhost:5000
 
-# Or scale horizontally with Docker + Nginx LB + Redis:
+# Optional cluster / Docker scaling:
+# npm run start:cluster
 # docker compose up --build --scale api=3
 
 # 2) Frontend (second terminal)
-cd examguard/frontend
-copy .env.example .env        # REACT_APP_BACKEND_URL=http://localhost:5000
-npm install
-npm start                     # app on http://localhost:3000
+cd ../frontend
+copy .env.example .env       # REACT_APP_BACKEND_URL=http://localhost:5000
+npm install --legacy-peer-deps
+npm start                    # App on http://localhost:3000
+
+# 3) Desktop Companion Agent (for local testing or standalone .exe packaging)
+cd ../agent
+npm run setup:windows        # One-time HKCU examguard:// protocol & silent startup registration
+# Or build standalone self-installing Windows binary:
+npm run build:exe
 ```
 
-### Demo accounts (created by `npm run seed`)
-
+### Demo Accounts (`npm run seed`)
 | Role | Email | Password |
 |---|---|---|
-| Platform admin | (your `ADMIN_EMAIL`) | (your `ADMIN_PASSWORD`) |
-| HR — Acme Technologies (verified) | hr@examguard.test | Hr@12345 |
-| HR — Other Corp (pending) | hr2@examguard.test | Hr@12345 |
-| Candidate | candidate@examguard.test | Candidate@123 |
+| Platform Admin | `ADMIN_EMAIL` from `.env` | `ADMIN_PASSWORD` from `.env` |
+| HR — Acme Technologies (Verified) | `hr@examguard.test` | `Hr@12345` |
+| HR — Other Corp (Pending) | `hr2@examguard.test` | `Hr@12345` |
+| Candidate | `candidate@examguard.test` | `Candidate@123` |
 
-## Full demo walkthrough
+---
 
-1. Register a company at `/register` → verify email → log in.
-2. Log in as platform admin (`/admin`) → **Companies → Verify** the new company (publishing is
-   blocked until verified).
-3. As HR: **Create examination** → select at least one paper-pattern type (MCQ/Coding/Descriptive/
-   Aptitude — creation is rejected with none) → add questions → **Publish**.
-4. **Invitations**: paste candidate emails → each receives a secure single-use link (tokens are
-   stored **hashed**; “Copy link” mints a fresh link shown once).
-5. Candidate opens the link → registers → **View instructions & start** → exam runner with
-   server-controlled countdown, question palette, autosave, code editor.
-6. Switch tabs / lose focus during the exam → browser events are recorded (Layer A).
-7. HR **Monitor** page: live sessions; the **demo simulator** injects clearly-labeled simulated
-   device events (Layer B demo mode) — watch risk scores and explainable reasons.
-8. **Security alerts console** (dark): filter alerts, read the reasons, record a review decision
-   (under review / resolved / inconclusive) with notes.
-9. **Results**: backend-evaluated scores, per-type breakdown, rankings, security-review column
-   (kept separate from scores), CSV export, manual descriptive scoring, result release.
+## Security & Configuration (`backend/.env`)
 
-## Security design
+- Native `bcrypt` / `bcryptjs` password verification, `httpOnly` JWT access (12h) + refresh (7d) cookies, account + IP+email brute-force lockouts, Mongo operator sanitization, and hashed single-use invitation tokens (`crypto.randomBytes(32)` + SHA-256).
+- See [backend/.env.example](./backend/.env.example) for all options (`MONGO_URL`, `REDIS_URL`, `EMAIL_PROVIDER=console|brevo|smtp|resend`, `CODE_SANDBOX_MODE`, `MEDIA_STORAGE_PROVIDER`, `AGENT_DOWNLOAD_WIN_URL`).
 
-- bcryptjs password hashing; JWT access (12 h) + refresh (7 d) in httpOnly cookies.
-- Role-based authorization middleware + company-scoped queries (tenant isolation; 404 on foreign records).
-- Brute-force lockout (5 fails → 15 min), global + per-route rate limits, Mongo operator sanitization.
-- Invitation tokens: `crypto.randomBytes(32)` stored as SHA-256 hashes with expiry and revocation.
-- Server-side exam timing (`endsAt = min(start + duration, window end)`), single session per candidate,
-  idempotent submit (409 on duplicate), refresh-safe answer autosave.
-- Audit log for logins, publishes, invitation sends, alert reviews, CSV exports, admin access.
-- Correct answers / hidden test cases / model answers are never sent to the browser before submission.
+---
 
-## Configuration (backend/.env)
+## Tests
 
-| Key | Meaning |
-|---|---|
-| `MONGO_URL`, `DB_NAME` | MongoDB connection |
-| `JWT_SECRET` | 64-char random hex (required) |
-| `APP_BASE_URL` | Frontend origin used in email links |
-| `EMAIL_PROVIDER` | `console` (log only) or `resend` (real email) |
-| `EMERGENT_EMAIL_KEY` / `RESEND_API_KEY` | Managed proxy key (inside Emergent) or your own Resend key |
-| `EMAIL_FROM_NAME` | Sender display name shown in emails |
-| `PYTHON_CMD` / `NODE_CMD` | Commands used by the coding evaluator |
+```powershell
+# Backend tests (Jest + Supertest)
+cd backend; npm test
 
-## What is intentionally *not* claimed
+# Frontend component tests
+cd ../frontend; $env:CI="true"; npm test -- --watchAll=false
 
-- No guarantee that every prohibited application or remote-access tool is detected.
-- No claim that a single signal proves misconduct — reviewers decide, with notes and states
-  (new / under review / resolved / inconclusive).
-- No ML accuracy claims. If ML is added later, document datasets and false-positive/-negative rates.
+# Companion Agent tests
+cd ../agent; npm test
+```
+
+---
+
+## Honest Scope & Limitations
+
+- **Rule-Based Engine:** Risk scoring (`0–39` Low, `40–69` Medium, `70–89` High, `90–100` Critical) is transparent and rule-driven, not a machine learning model.
+- **OS & Device Boundaries:** Native remote desktop tools (Parsec, TightVNC, AnyDesk, TeamViewer, etc.) are detected when the candidate runs the Desktop Companion Agent. Pure browser-tab apps are flagged indirectly via tab-switch/focus-loss events; external devices or hardware capture cannot be detected by software alone.
+- **Production Requirements:** Run `docker build -t examguard-sandbox:latest ./sandbox` on a Docker host for full multi-language container isolation, configure Redis (`REDIS_URL`) for multi-worker SSE, and code-sign `examguard-agent.exe` before wide public distribution to prevent Windows SmartScreen prompts.

@@ -1,6 +1,6 @@
 FROM node:22-alpine
 WORKDIR /app
-RUN apk add --no-cache python3 make g++ docker-cli
+RUN apk add --no-cache python3 gcc g++ openjdk17-jdk make docker-cli
 COPY package*.json ./
 RUN npm ci --omit=dev
 COPY server.js cluster.js ./

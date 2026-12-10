@@ -320,7 +320,7 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
               title: "Proctored Assessment",
               durationMinutes: 30,
               sections: [],
-              monitoring: { fullscreenRequired: false, agentRequired: true },
+              monitoring: { fullscreenRequired: false, agentRequired: true, mediaRequired: false },
             },
             questions: [{ id: "q1", type: "mcq", text: "Test question?", marks: 5, options: ["A", "B"], order: 0 }],
             answers: {},
@@ -373,7 +373,7 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
               title: "Open Browser Assessment",
               durationMinutes: 30,
               sections: [],
-              monitoring: { fullscreenRequired: false, agentRequired: false },
+              monitoring: { fullscreenRequired: false, agentRequired: false, mediaRequired: false },
             },
             questions: [{ id: "q1", type: "mcq", text: "What is 2+2?", marks: 5, options: ["3", "4"], order: 0 }],
             answers: {},
@@ -432,7 +432,7 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
           data: {
             session: { id: "sess-code-1", startedAt: new Date().toISOString(), endsAt: new Date(Date.now() + 1800000).toISOString(), status: "active" },
             serverNow: new Date().toISOString(),
-            exam: { id: "ex1", title: "Coding Test", durationMinutes: 30, sections: [], monitoring: { fullscreenRequired: false, agentRequired: false } },
+            exam: { id: "ex1", title: "Coding Test", durationMinutes: 30, sections: [], monitoring: { fullscreenRequired: false, agentRequired: false, mediaRequired: false } },
             questions: [
               {
                 id: "qc1",
@@ -480,6 +480,62 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
         expect.any(Object)
       );
     });
+  });
+
+  test("ExamRunner hides exam questions until Camera and Microphone (audio/voice) are enabled when mediaRequired=true", async () => {
+    useAuth.mockReturnValue({
+      user: { id: "c1", email: "cand@test.com", role: "candidate" },
+      company: null,
+      setUser: jest.fn(),
+      setCompany: jest.fn(),
+    });
+    const prevMediaDevices = navigator.mediaDevices;
+    const stopMock = jest.fn();
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: jest.fn().mockResolvedValue({
+          getVideoTracks: () => [{ readyState: "live", stop: stopMock }],
+          getAudioTracks: () => [{ readyState: "live", stop: stopMock }],
+          getTracks: () => [{ stop: stopMock }],
+        }),
+      },
+    });
+
+    try {
+      http.post.mockImplementation((url) => {
+        if (url.includes("/start")) {
+          return Promise.resolve({
+            data: {
+              session: { id: "sess-med-1", startedAt: new Date().toISOString(), endsAt: new Date(Date.now() + 1800000).toISOString(), status: "active" },
+              serverNow: new Date().toISOString(),
+              exam: { id: "ex1", title: "Media Gated Exam", durationMinutes: 30, sections: [], monitoring: { fullscreenRequired: false, agentRequired: false, mediaRequired: true } },
+              questions: [{ id: "q1", type: "mcq", text: "Hidden until camera+voice active", marks: 5, options: ["Yes", "No"], order: 0 }],
+              answers: {},
+            },
+          });
+        }
+        return Promise.resolve({ data: {} });
+      });
+
+      render(
+        <MemoryRouter>
+          <ExamRunner />
+        </MemoryRouter>
+      );
+
+      expect(await screen.findByTestId("media-gate-overlay")).toBeInTheDocument();
+      expect(screen.queryByTestId("runner-question-card")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("media-skip-button")).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("media-enable-button"));
+
+      expect(await screen.findByTestId("runner-question-card")).toBeInTheDocument();
+      expect(screen.getByTestId("runner-question-text")).toHaveTextContent("Hidden until camera+voice active");
+      expect(screen.queryByTestId("media-gate-overlay")).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: prevMediaDevices });
+    }
   });
 
   test("ExamMonitor active session modal exposes live proctor warning and termination controls", async () => {

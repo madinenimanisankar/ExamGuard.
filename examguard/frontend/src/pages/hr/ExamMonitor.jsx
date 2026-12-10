@@ -66,6 +66,7 @@ export default function ExamMonitor() {
       setSettings({
         fullscreenRequired: Boolean(data.exam.monitoring?.fullscreenRequired),
         agentRequired: Boolean(data.exam.monitoring?.agentRequired),
+        mediaRequired: data.exam.monitoring?.mediaRequired !== false,
         thresholds: { medium: 40, high: 70, critical: 90, ...(data.exam.monitoring?.thresholds || {}) },
         weights: WEIGHT_KEYS.reduce((acc, k) => ({ ...acc, [k]: data.exam.monitoring?.weights?.[k] ?? undefined }), {}),
         prohibitedList: (data.exam.monitoring?.prohibitedList || []).join(", "),
@@ -170,6 +171,7 @@ export default function ExamMonitor() {
         monitoring: {
           fullscreenRequired: settings.fullscreenRequired,
           agentRequired: settings.agentRequired,
+          mediaRequired: settings.mediaRequired,
           simulatorEnabled: false,
           thresholds: settings.thresholds,
           weights: settings.weights,
@@ -321,7 +323,14 @@ export default function ExamMonitor() {
           Weights are summed per recorded browser, webcam/audio, or companion signal (capped at 5 per type, 15-minute window, max 100). Alerts fire at the medium threshold.
         </p>
         <div className="mt-4 space-y-4">
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="flex items-center gap-3 rounded-lg border p-3">
+              <Switch checked={settings.mediaRequired !== false} onCheckedChange={(v) => setSettings((s) => ({ ...s, mediaRequired: v }))} data-testid="media-required-switch" />
+              <div>
+                <Label className="block">Require Camera &amp; Voice/Audio</Label>
+                <p className="text-[11px] text-muted-foreground">Blocks exam questions until camera and microphone are both active.</p>
+              </div>
+            </div>
             <div className="flex items-center gap-3 rounded-lg border p-3">
               <Switch checked={settings.fullscreenRequired} onCheckedChange={(v) => setSettings((s) => ({ ...s, fullscreenRequired: v }))} data-testid="fullscreen-required-switch" />
               <Label className="flex-1">Require full screen during the exam</Label>

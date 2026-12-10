@@ -113,11 +113,13 @@ export default function ExamRunner() {
   const [customStdinOpen, setCustomStdinOpen] = useState(false);
   const [customStdin, setCustomStdin] = useState({});
   const [proctorWarning, setProctorWarning] = useState(null);
+  const [mediaState, setMediaState] = useState({ ready: false, camOk: false, micOk: false, consent: "pending" });
 
   const offsetRef = useRef(0);
   const dirtyRef = useRef(new Set());
   const inflightSavesRef = useRef(new Set());
   const answersRef = useRef({});
+  const codeDraftsRef = useRef({});
   const lastSentRef = useRef({});
   const eventQueueRef = useRef([]);
   const flushTimerRef = useRef(null);
@@ -147,7 +149,7 @@ export default function ExamRunner() {
     if (type !== "heartbeat" && lastSentRef.current[type] && now - lastSentRef.current[type] < 3000) return;
     lastSentRef.current[type] = now;
 
-    const isUrgentMedia = ["face_missing", "multiple_faces", "head_pose_away", "camera_obscured", "camera_lost", "audio_activity"].includes(type);
+    const isUrgentMedia = ["face_missing", "multiple_faces", "head_pose_away", "camera_obscured", "camera_lost", "mic_lost", "audio_activity"].includes(type);
     if (type === "heartbeat" || immediate || isUrgentMedia) {
       http.post("/security/events", { sessionId: session.id, type, meta, occurredAt: new Date(now).toISOString() }, { headers: clientHeaders }).catch(() => {});
       return;
@@ -479,11 +481,31 @@ export default function ExamRunner() {
   const setAnswer = useCallback((qid, patch) => {
     const defLang = questions.find((x) => x.id === qid)?.problem?.languages?.[0] || "javascript";
     const prev = answersRef.current[qid] || { selected: null, code: "", language: defLang, text: "" };
-    const next = { ...answersRef.current, [qid]: { ...prev, ...patch } };
+    const nextAns = { ...prev, ...patch };
+    const langKey = nextAns.language || defLang;
+    if (typeof nextAns.code === "string") {
+      codeDraftsRef.current[qid] = { ...(codeDraftsRef.current[qid] || {}), [langKey]: nextAns.code };
+    }
+    const next = { ...answersRef.current, [qid]: nextAns };
     answersRef.current = next;
     dirtyRef.current.add(qid);
     setAnswers(next);
   }, [questions]);
+
+  const changeCodingLanguage = useCallback((question, newLang) => {
+    if (!question) return;
+    const prevAns = answersRef.current[question.id] || {};
+    const prevLang = prevAns.language || question.problem?.languages?.[0] || "javascript";
+    codeDraftsRef.current[question.id] = {
+      ...(codeDraftsRef.current[question.id] || {}),
+      [prevLang]: prevAns.code ?? "",
+    };
+    const cachedDraft = codeDraftsRef.current[question.id]?.[newLang];
+    const nextCode = typeof cachedDraft === "string" && cachedDraft.trim()
+      ? cachedDraft
+      : CODE_TEMPLATES[newLang] || "";
+    setAnswer(question.id, { language: newLang, code: nextCode });
+  }, [setAnswer]);
 
   const selectQuestion = useCallback((idx) => {
     if (hasSectionTimers && (questions[idx]?.section || 0) !== currentSection) return;
@@ -525,6 +547,21 @@ export default function ExamRunner() {
   }, [session, runningCode, flushDirty, clientHeaders, customStdin]);
 
   const q = questions[current];
+  const mediaRequired = exam?.monitoring?.mediaRequired !== false;
+  const mediaBlocked = mediaRequired && !mediaState.ready;
+
+  useEffect(() => {
+    if (!q || q.type !== "coding") return;
+    const activeLang = answersRef.current[q.id]?.language || q.problem?.languages?.[0] || "javascript";
+    const curCode = answersRef.current[q.id]?.code || "";
+    if (!curCode.trim() && CODE_TEMPLATES[activeLang]) {
+      const nextAns = { selected: null, text: "", ...(answersRef.current[q.id] || {}), language: activeLang, code: CODE_TEMPLATES[activeLang] };
+      codeDraftsRef.current[q.id] = { ...(codeDraftsRef.current[q.id] || {}), [activeLang]: CODE_TEMPLATES[activeLang] };
+      const next = { ...answersRef.current, [q.id]: nextAns };
+      answersRef.current = next;
+      setAnswers(next);
+    }
+  }, [q]);
   const answeredCount = useMemo(() => questions.filter((x) => {
     const a = answers[x.id];
     return a && (a.selected != null || (a.code || "").trim() || (a.text || "").trim());
@@ -689,10 +726,20 @@ export default function ExamRunner() {
             </button>
           </div>
         )}
-        <MediaMonitor sessionId={session.id} onEvent={report} />
+        <MediaMonitor sessionId={session.id} onEvent={report} required={mediaRequired} onStatusChange={setMediaState} />
+        {mediaBlocked && (
+          <div className="mb-6 rounded-2xl border border-amber-300 bg-amber-50/70 p-8 text-center" data-testid="media-gate-overlay">
+            <ShieldAlert className="mx-auto h-10 w-10 text-amber-600" />
+            <h2 className="mt-3 font-display text-lg font-bold text-slate-900">Camera &amp; Audio (Voice) Required</h2>
+            <p className="mt-1.5 text-sm text-muted-foreground">
+              This examination requires both an active webcam video feed and a live microphone audio feed. Click <strong>Allow Camera &amp; Mic</strong> above — exam questions will appear as soon as both are active.
+            </p>
+          </div>
+        )}
       </div>
 
-      <div className="mx-auto grid max-w-5xl gap-6 px-4 py-6 lg:grid-cols-[1fr_220px]">
+      {!mediaBlocked && (
+        <div className="mx-auto grid max-w-5xl gap-6 px-4 py-6 lg:grid-cols-[1fr_220px]">
         <div className="rounded-xl border bg-card p-6" data-testid="runner-question-card">
           <div className="flex items-center justify-between">
             <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Question {current + 1} of {questions.length} · {q.type}</p>
@@ -742,10 +789,10 @@ export default function ExamRunner() {
                   <select
                     data-testid="runner-language-select"
                     value={answers[q.id]?.language || q.problem?.languages?.[0] || "javascript"}
-                    onChange={(e) => setAnswer(q.id, { language: e.target.value })}
+                    onChange={(e) => changeCodingLanguage(q, e.target.value)}
                     className="rounded-lg border px-2 py-1.5 text-sm"
                   >
-                    {(q.problem?.languages || ["javascript"]).map((l) => <option key={l} value={l}>{l}</option>)}
+                    {(q.problem?.languages?.length ? q.problem.languages : ["javascript", "python", "c", "cpp", "java"]).map((l) => <option key={l} value={l}>{l}</option>)}
                   </select>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -779,7 +826,7 @@ export default function ExamRunner() {
                     className="gap-1.5"
                   >
                     {runningCode ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-                    Run code
+                    Compile &amp; Run
                   </Button>
                 </div>
               </div>
@@ -820,22 +867,50 @@ export default function ExamRunner() {
               </div>
               {runResult[q.id] && (
                 <div className="space-y-2 rounded-lg border bg-muted/30 p-3 text-xs" data-testid="code-run-results">
-                  <div className="flex items-center justify-between font-semibold">
-                    <span>{runResult[q.id].customRun ? "Custom Stdin Output" : "Example Test Output Comparison"}</span>
-                    {!runResult[q.id].customRun && (
-                      <span className={runResult[q.id].passed === runResult[q.id].total && runResult[q.id].total > 0 ? "text-emerald-700" : "text-amber-700"}>
-                        Passed {runResult[q.id].passed} / {runResult[q.id].total}
-                      </span>
-                    )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                    <span>
+                      {runResult[q.id].customRun ? "Custom Stdin Output" : "Sample Test Output Comparison"}
+                      {runResult[q.id].language ? ` (${runResult[q.id].language})` : ""}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {runResult[q.id].compileStatus === "compiled" && (
+                        <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
+                          Compiled
+                        </span>
+                      )}
+                      {runResult[q.id].compileStatus === "error" && (
+                        <span className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-800">
+                          Compilation Error
+                        </span>
+                      )}
+                      {!runResult[q.id].customRun && (
+                        <span className={runResult[q.id].passed === runResult[q.id].total && runResult[q.id].total > 0 ? "text-emerald-700" : "text-amber-700"}>
+                          Passed {runResult[q.id].passed} / {runResult[q.id].total}
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  {runResult[q.id].error && <p className="text-destructive">{runResult[q.id].error}</p>}
+                  {runResult[q.id].error && (
+                    <pre className="whitespace-pre-wrap rounded border border-red-200 bg-red-50/70 p-2 font-mono text-[11px] text-destructive">
+                      {runResult[q.id].error}
+                    </pre>
+                  )}
                   {(runResult[q.id].results || []).map((r) => (
                     <div key={r.index} className={`rounded border p-2.5 font-mono ${runResult[q.id].customRun ? "border-slate-300 bg-background" : r.passed ? "border-emerald-300 bg-emerald-50/70" : "border-red-300 bg-red-50/70"}`}>
                       <div className="mb-1 flex items-center justify-between font-sans font-semibold">
-                        <span>{runResult[q.id].customRun ? "Scratch Run" : `Example ${r.index}`}</span>
+                        <span>
+                          {runResult[q.id].customRun ? "Custom Stdin Run" : `Sample Case ${r.index}`}
+                          {r.timeMs ? <span className="ml-2 font-normal text-muted-foreground">({r.timeMs} ms)</span> : null}
+                        </span>
                         {!runResult[q.id].customRun && (
                           <span className={r.passed ? "text-emerald-700" : "text-red-700"}>
-                            {r.passed ? "PASS" : r.timedOut ? "TIMEOUT" : "WRONG ANSWER"}
+                            {r.passed
+                              ? "PASS"
+                              : r.status === "time_limit_exceeded" || r.timedOut
+                                ? "TIME LIMIT EXCEEDED"
+                                : r.status === "runtime_error"
+                                  ? "RUNTIME ERROR"
+                                  : "WRONG ANSWER"}
                           </span>
                         )}
                       </div>
@@ -898,7 +973,8 @@ export default function ExamRunner() {
           activeSection={currentSection}
           hasSectionTimers={hasSectionTimers}
         />
-      </div>
+        </div>
+      )}
 
       <AlertDialog open={confirmOpen} onOpenChange={(v) => { if (!submitting) { setConfirmOpen(v); setSubmitError(""); } }}>
         <AlertDialogContent>

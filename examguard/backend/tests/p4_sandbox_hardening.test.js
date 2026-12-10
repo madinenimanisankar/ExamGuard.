@@ -181,4 +181,36 @@ describe('Coding Sandbox Security & Fail-Closed Hardening (Phase 6)', () => {
     expect(runArgs).toContain('--cap-drop=ALL');
     expect(runArgs.join(' ')).toContain('java -Xmx96m -cp /work Solution');
   });
+
+  test('JS sandbox supports HackerEarth process.stdin, readline, Buffer readFileSync(0), and reports timeMs & status', async () => {
+    delete process.env.CODE_SANDBOX_MODE;
+
+    const readlineRes = await evaluator.runCode({
+      language: 'javascript',
+      code: "const readline = require('readline'); const rl = readline.createInterface({ input: process.stdin }); const nums = []; rl.on('line', (l) => { if (l.trim()) nums.push(...l.trim().split(/\\s+/).map(Number)); }); rl.on('close', () => console.log(nums.reduce((a, b) => a + b, 0)));",
+      testCases: [{ input: '4 6\n10', output: '20' }],
+      timeLimitSeconds: 4,
+    });
+    expect(readlineRes.passed).toBe(1);
+    expect(readlineRes.compileStatus).toBe('compiled');
+    expect(readlineRes.results[0].status).toBe('passed');
+    expect(readlineRes.results[0].timeMs).toBeGreaterThan(0);
+
+    const stdinRes = await evaluator.runCode({
+      language: 'javascript',
+      code: "let buf = ''; process.stdin.on('data', (c) => { buf += c; }); process.stdin.on('end', () => console.log(buf.trim().toUpperCase()));",
+      testCases: [{ input: 'hackerearth', output: 'HACKEREARTH' }],
+      timeLimitSeconds: 4,
+    });
+    expect(stdinRes.passed).toBe(1);
+
+    const emptyRes = await evaluator.runCode({
+      language: 'javascript',
+      code: '   ',
+      testCases: [{ input: '', output: '1' }],
+      timeLimitSeconds: 2,
+    });
+    expect(emptyRes.error).toMatch(/empty/i);
+    expect(emptyRes.compileStatus).toBe('error');
+  });
 });

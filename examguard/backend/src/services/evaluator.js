@@ -44,6 +44,26 @@ function normalizeOut(s) {
   return String(s == null ? '' : s).replace(/\r/g, '').split('\n').map((l) => l.trimEnd()).join('\n').trim();
 }
 
+function safeProcessEnv(workDir = os.tmpdir()) {
+  const safe = {
+    HOME: workDir,
+    TMP: workDir,
+    TEMP: workDir,
+    LANG: 'C.UTF-8',
+  };
+  for (const key of ['PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'JAVA_HOME']) {
+    if (process.env[key]) safe[key] = process.env[key];
+  }
+  return safe;
+}
+
+function classifyCaseStatus({ timedOut, exitCode, passed }) {
+  if (passed) return 'passed';
+  if (timedOut) return 'time_limit_exceeded';
+  if (exitCode !== 0) return 'runtime_error';
+  return 'wrong_answer';
+}
+
 function resetSandboxCache() {
   sandboxCache = { checkedAt: 0, available: false, reason: 'reset' };
 }
@@ -280,14 +300,59 @@ process.stdin.on('end', () => {
   let payload;
   try { payload = JSON.parse(raw); } catch (e) { process.stderr.write('Invalid harness payload'); process.exit(1); }
   const { code, stdin, timeoutMs } = payload;
+  const stdinStr = String(stdin || '');
   const fsMock = {
-    readFileSync(fd) {
-      if (fd === 0 || fd === '/dev/stdin') return String(stdin || '');
+    readFileSync(fd, enc) {
+      if (fd === 0 || fd === '/dev/stdin') {
+        const hasEnc = typeof enc === 'string' || (enc && typeof enc === 'object' && enc.encoding);
+        return hasEnc ? stdinStr : Buffer.from(stdinStr, 'utf8');
+      }
       throw new Error('Filesystem access is disabled in coding sandbox');
+    }
+  };
+  const stdinListeners = { data: [], end: [] };
+  let stdinDispatched = false;
+  const dispatchStdin = () => {
+    if (stdinDispatched) return;
+    stdinDispatched = true;
+    queueMicrotask(() => {
+      for (const fn of stdinListeners.data) fn(stdinStr);
+      for (const fn of stdinListeners.end) fn();
+    });
+  };
+  const mockStdin = {
+    resume() { dispatchStdin(); return mockStdin; },
+    pause() { return mockStdin; },
+    setEncoding() { return mockStdin; },
+    read() { return stdinStr; },
+    on(ev, fn) {
+      if (stdinListeners[ev]) stdinListeners[ev].push(fn);
+      if (ev === 'end' || ev === 'data') dispatchStdin();
+      return mockStdin;
+    },
+    once(ev, fn) { return mockStdin.on(ev, fn); },
+  };
+  const readlineMock = {
+    createInterface() {
+      const rlListeners = { line: [], close: [] };
+      const lines = stdinStr.length ? stdinStr.replace(/\\r/g, '').split('\\n') : [];
+      queueMicrotask(() => {
+        for (const l of lines) {
+          for (const fn of rlListeners.line) fn(l);
+        }
+        for (const fn of rlListeners.close) fn();
+      });
+      const iface = {
+        on(ev, fn) { if (rlListeners[ev]) rlListeners[ev].push(fn); return iface; },
+        once(ev, fn) { return iface.on(ev, fn); },
+        close() {},
+      };
+      return iface;
     }
   };
   const safeRequire = (mod) => {
     if (mod === 'fs' || mod === 'node:fs') return fsMock;
+    if (mod === 'readline' || mod === 'node:readline') return readlineMock;
     throw new Error('Module "' + mod + '" is blocked in coding sandbox');
   };
   const customConsole = {
@@ -300,9 +365,10 @@ process.stdin.on('end', () => {
     console: customConsole,
     require: safeRequire,
     Buffer,
-    Math, Date, JSON, RegExp, Map, Set, WeakMap, WeakSet, Array, Object, Number, String, Boolean, BigInt, Error, TypeError, RangeError, SyntaxError,
+    Math, Date, JSON, RegExp, Map, Set, WeakMap, WeakSet, Array, Object, Number, String, Boolean, BigInt, Error, TypeError, RangeError, SyntaxError, Promise,
     parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
-    process: { env: {}, stdout: { write: (s) => process.stdout.write(String(s)) }, stderr: { write: (s) => process.stderr.write(String(s)) }, exit: () => {} },
+    setTimeout, clearTimeout,
+    process: { env: {}, stdin: mockStdin, stdout: { write: (s) => process.stdout.write(String(s)) }, stderr: { write: (s) => process.stderr.write(String(s)) }, exit: () => {} },
   }, { codeGeneration: { strings: false, wasm: false } });
   try {
     vm.runInNewContext(code, ctx, { timeout: Math.max(500, Number(timeoutMs) || 4000) });
@@ -314,20 +380,28 @@ process.stdin.on('end', () => {
 });
 `;
 
+function nodePermissionArgs() {
+  const major = parseInt(String(process.versions?.node || '22').split('.')[0], 10);
+  if (major >= 22) return ['--permission'];
+  if (major >= 20) return ['--experimental-permission'];
+  return [];
+}
+
 function runOnceJsIsolated({ code, stdin, timeoutMs }) {
   return new Promise((resolve) => {
+    const started = Date.now();
     let settled = false;
     let timedOut = false;
     const finish = (r) => {
       if (settled) return;
       settled = true;
-      resolve(r);
+      resolve({ ...r, timeMs: Math.max(1, Date.now() - started) });
     };
 
     const nodeBin = process.execPath || env.nodeCmd || 'node';
-    const child = spawn(nodeBin, ['--permission', '-e', JS_VM_HARNESS], {
+    const child = spawn(nodeBin, [...nodePermissionArgs(), '-e', JS_VM_HARNESS], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: {},
+      env: safeProcessEnv(),
     });
     let stdout = '';
     let stderr = '';
@@ -353,48 +427,62 @@ function runOnceJsIsolated({ code, stdin, timeoutMs }) {
   });
 }
 
+function spawnPythonCandidate(bins, idx, file, dir, stdin, timeoutMs, resolve) {
+  if (idx >= bins.length) {
+    resolve({ stdout: '', stderr: '', timedOut: false, sandboxError: true, error: 'Python runtime unavailable on server' });
+    return;
+  }
+  const started = Date.now();
+  const pyBin = bins[idx];
+  let settled = false;
+  let timedOut = false;
+  const finish = (r) => {
+    if (settled) return;
+    settled = true;
+    resolve({ ...r, timeMs: Math.max(1, Date.now() - started) });
+  };
+  const child = spawn(pyBin, ['-I', file], {
+    cwd: dir,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: safeProcessEnv(dir),
+  });
+  let stdout = '';
+  let stderr = '';
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { child.kill('SIGKILL'); } catch { /* ignore */ }
+  }, timeoutMs);
+  child.stdout.on('data', (d) => { if (stdout.length < 200000) stdout += d; });
+  child.stderr.on('data', (d) => { if (stderr.length < 100000) stderr += d; });
+  child.on('error', (e) => {
+    clearTimeout(timer);
+    if (e.code === 'ENOENT' && idx + 1 < bins.length) {
+      settled = true;
+      spawnPythonCandidate(bins, idx + 1, file, dir, stdin, timeoutMs, resolve);
+      return;
+    }
+    finish({ stdout: '', stderr: '', timedOut: false, sandboxError: true, error: `Python runtime unavailable: ${e.message}` });
+  });
+  child.on('close', (exitCode) => {
+    clearTimeout(timer);
+    finish({ stdout, stderr, timedOut, exitCode });
+  });
+  child.stdin.on('error', () => {});
+  child.stdin.write(stdin == null ? '' : String(stdin));
+  child.stdin.end();
+}
+
 function runOncePythonIsolated({ code, stdin, timeoutMs }) {
   return new Promise((resolve) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'examguard-py-'));
     const file = path.join(dir, 'solution.py');
     fs.writeFileSync(file, code, { mode: 0o444 });
 
-    let settled = false;
-    let timedOut = false;
-    const finish = (r) => {
-      if (settled) return;
-      settled = true;
+    const bins = [...new Set([env.pythonCmd, process.platform === 'win32' ? 'python' : 'python3', 'python3', 'python'].filter(Boolean))];
+    spawnPythonCandidate(bins, 0, file, dir, stdin, timeoutMs, (res) => {
       try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
-      resolve(r);
-    };
-
-    const pyBin = env.pythonCmd || (process.platform === 'win32' ? 'python' : 'python3');
-    const child = spawn(pyBin, ['-I', file], {
-      cwd: dir,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: {},
+      resolve(res);
     });
-    let stdout = '';
-    let stderr = '';
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
-    }, timeoutMs);
-
-    child.stdout.on('data', (d) => { if (stdout.length < 200000) stdout += d; });
-    child.stderr.on('data', (d) => { if (stderr.length < 100000) stderr += d; });
-    child.on('error', (e) => {
-      clearTimeout(timer);
-      finish({ stdout: '', stderr: '', timedOut: false, sandboxError: true, error: `Python runtime unavailable: ${e.message}` });
-    });
-    child.on('close', (exitCode) => {
-      clearTimeout(timer);
-      finish({ stdout, stderr, timedOut, exitCode });
-    });
-    child.stdin.on('error', () => {});
-    child.stdin.write(stdin == null ? '' : String(stdin));
-    child.stdin.end();
   });
 }
 
@@ -418,14 +506,14 @@ function runCompiledSuiteLocal({ language, code, testCases, timeoutMs }) {
       try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
     };
 
-    execFile(compiler, compileArgs, { timeout: 10000, env: {} }, async (cErr, _cOut, cStderr) => {
+    execFile(compiler, compileArgs, { timeout: 12000, env: safeProcessEnv(dir) }, async (cErr, _cOut, cStderr) => {
       if (cErr) {
         cleanup();
         if (cErr.code === 'ENOENT') {
           resolve({ sandboxUnavailable: true, error: `${compiler} compiler unavailable — queued for manual review`, results: [] });
           return;
         }
-        const msg = String(cStderr || cErr.message || 'Compilation failed').trim().slice(0, 500);
+        const msg = String(cStderr || cErr.message || 'Compilation failed').trim().slice(0, 800);
         resolve({ sandboxUnavailable: false, compileError: msg, results: [] });
         return;
       }
@@ -433,12 +521,13 @@ function runCompiledSuiteLocal({ language, code, testCases, timeoutMs }) {
       const results = [];
       for (let idx = 0; idx < testCases.length; idx += 1) {
         const tc = testCases[idx];
+        const caseStart = Date.now();
         const runOne = await new Promise((done) => {
           let settled = false;
           let timedOut = false;
           const cmd = language === 'java' ? 'java' : outBin;
           const cmdArgs = language === 'java' ? ['-Xmx96m', '-cp', dir, className || 'Main'] : [];
-          const child = spawn(cmd, cmdArgs, { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'], env: {} });
+          const child = spawn(cmd, cmdArgs, { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'], env: safeProcessEnv(dir) });
           let stdout = '';
           let stderr = '';
           const timer = setTimeout(() => {
@@ -466,10 +555,13 @@ function runCompiledSuiteLocal({ language, code, testCases, timeoutMs }) {
         }
         const expected = normalizeOut(tc.output);
         const actual = normalizeOut(runOne.stdout);
+        const passed = !runOne.timedOut && runOne.exitCode === 0 && actual === expected;
         results.push({
           index: idx + 1,
-          passed: !runOne.timedOut && runOne.exitCode === 0 && actual === expected,
+          passed,
+          status: classifyCaseStatus({ timedOut: runOne.timedOut, exitCode: runOne.exitCode, passed }),
           timedOut: runOne.timedOut,
+          timeMs: Math.max(1, Date.now() - caseStart),
           actual: actual.slice(0, 500),
           expected: expected.slice(0, 500),
           stderr: String(runOne.stderr || '').trim().slice(0, 500),
@@ -484,7 +576,10 @@ function runCompiledSuiteLocal({ language, code, testCases, timeoutMs }) {
 async function runCode({ language, code, testCases, timeLimitSeconds }) {
   const inputErr = validateExecutionInputs({ language, code, testCases });
   if (inputErr) {
-    return { passed: 0, total: 0, results: [], error: inputErr, sandboxUnavailable: false };
+    return { passed: 0, total: 0, results: [], error: inputErr, sandboxUnavailable: false, compileStatus: 'error' };
+  }
+  if (!String(code || '').trim()) {
+    return { passed: 0, total: (testCases || []).length, results: [], error: 'Source code cannot be empty', sandboxUnavailable: false, compileStatus: 'error' };
   }
 
   if (process.env.CODE_SANDBOX_MODE === 'disabled') {
@@ -522,12 +617,13 @@ async function runCode({ language, code, testCases, timeLimitSeconds }) {
         return { passed: 0, total: bounded.length, results: [], sandboxUnavailable: true, error: cmp.error };
       }
       if (cmp.compileError) {
-        return { passed: 0, total: bounded.length, results: [], sandboxUnavailable: false, error: `Compile error: ${cmp.compileError}` };
+        return { passed: 0, total: bounded.length, results: [], sandboxUnavailable: false, compileStatus: 'error', error: `Compile error: ${cmp.compileError}` };
       }
       try {
         const results = [];
         for (let idx = 0; idx < bounded.length; idx += 1) {
           const tc = bounded[idx];
+          const caseStart = Date.now();
           const r = await runCompiledCaseInContainer({
             dir: cmp.dir,
             language,
@@ -540,16 +636,19 @@ async function runCode({ language, code, testCases, timeLimitSeconds }) {
           }
           const expected = normalizeOut(tc.output);
           const actual = normalizeOut(r.stdout);
+          const passed = !r.timedOut && r.exitCode === 0 && actual === expected;
           results.push({
             index: idx + 1,
-            passed: !r.timedOut && r.exitCode === 0 && actual === expected,
+            passed,
+            status: classifyCaseStatus({ timedOut: r.timedOut, exitCode: r.exitCode, passed }),
             timedOut: r.timedOut,
+            timeMs: Math.max(1, Date.now() - caseStart),
             actual: actual.slice(0, 500),
             expected: expected.slice(0, 500),
             stderr: String(r.stderr || '').trim().slice(0, 500),
           });
         }
-        return { passed: results.filter((r) => r.passed).length, total: results.length, results, error: null, sandboxUnavailable: false };
+        return { passed: results.filter((r) => r.passed).length, total: results.length, results, error: null, sandboxUnavailable: false, compileStatus: 'compiled' };
       } finally {
         try { fs.rmSync(cmp.dir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
@@ -561,15 +660,16 @@ async function runCode({ language, code, testCases, timeLimitSeconds }) {
         return { passed: 0, total: bounded.length, results: [], sandboxUnavailable: true, error: cmpOut.error };
       }
       if (cmpOut.compileError) {
-        return { passed: 0, total: bounded.length, results: [], sandboxUnavailable: false, error: `Compile error: ${cmpOut.compileError}` };
+        return { passed: 0, total: bounded.length, results: [], sandboxUnavailable: false, compileStatus: 'error', error: `Compile error: ${cmpOut.compileError}` };
       }
       const passed = cmpOut.results.filter((r) => r.passed).length;
-      return { passed, total: cmpOut.results.length, results: cmpOut.results, error: null, sandboxUnavailable: false };
+      return { passed, total: cmpOut.results.length, results: cmpOut.results, error: null, sandboxUnavailable: false, compileStatus: 'compiled' };
     }
 
     const results = [];
     for (let idx = 0; idx < bounded.length; idx += 1) {
       const tc = bounded[idx];
+      const caseStart = Date.now();
       let r;
       if (useDocker) {
         r = await runOnceInContainer({ language, code, stdin: tc.input, timeoutMs });
@@ -594,14 +694,16 @@ async function runCode({ language, code, testCases, timeLimitSeconds }) {
       results.push({
         index: idx + 1,
         passed,
+        status: classifyCaseStatus({ timedOut: r.timedOut, exitCode: r.exitCode, passed }),
         timedOut: r.timedOut,
+        timeMs: r.timeMs || Math.max(1, Date.now() - caseStart),
         actual: actual.slice(0, 500),
         expected: expected.slice(0, 500),
         stderr: String(r.stderr || '').trim().slice(0, 500),
       });
     }
     const passed = results.filter((r) => r.passed).length;
-    return { passed, total: results.length, results, error: null, sandboxUnavailable: false };
+    return { passed, total: results.length, results, error: null, sandboxUnavailable: false, compileStatus: 'compiled' };
   } finally {
     releaseRunnerSlot();
   }
