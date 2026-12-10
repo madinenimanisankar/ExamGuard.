@@ -10,6 +10,8 @@ const sessionSchema = new Schema(
     endsAt: { type: Date, required: true },
     status: { type: String, enum: ['active', 'submitted', 'expired'], default: 'active' },
     submittedAt: { type: Date, default: null },
+    terminatedByProctor: { type: Boolean, default: false },
+    terminationReason: { type: String, default: '', maxlength: 300 },
     lastActivityAt: { type: Date, default: null },
     clientLockId: { type: String, default: null },
     agentStatus: { type: String, enum: ['not_connected', 'active', 'stale'], default: 'not_connected' },

@@ -7,11 +7,30 @@ import "prismjs/components/prism-clike";
 import "prismjs/components/prism-javascript";
 import "prismjs/components/prism-python";
 import "prismjs/themes/prism-tomorrow.css";
-import http, { apiError, BACKEND_URL } from "@/utils/api";
+import http, { apiError, BACKEND_URL, SSE_URL } from "@/utils/api";
+import { formatBytes, resolveInstallerHref, useAgentInstallerInfo } from "@/utils/agentInstaller";
 import MediaMonitor from "@/components/MediaMonitor";
 import { Button } from "@/components/ui/button";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
-import { ChevronLeft, ChevronRight, Loader2, Maximize2, WifiOff, ShieldAlert, Lock, ShieldCheck, Copy, PlugZap, RefreshCw } from "lucide-react";
+import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { ChevronLeft, ChevronRight, Loader2, Maximize2, WifiOff, ShieldAlert, Lock, ShieldCheck, Copy, PlugZap, RefreshCw, Play, ExternalLink, X, Download } from "lucide-react";
+
+const CODE_TEMPLATES = {
+  javascript: `const fs = require('fs');\nconst input = fs.readFileSync(0, 'utf8').trim();\n// Compute output and print with console.log\nconsole.log(input);\n`,
+  python: `import sys\ndata = sys.stdin.read().strip()\n# Compute output and print\nprint(data)\n`,
+  c: `#include <stdio.h>\nint main() {\n    // Read from stdin and print output\n    return 0;\n}\n`,
+  cpp: `#include <iostream>\nusing namespace std;\nint main() {\n    ios::sync_with_stdio(false);\n    cin.tie(nullptr);\n    // Read from cin and print to cout\n    return 0;\n}\n`,
+  java: `import java.util.*;\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Read from sc and System.out.println\n    }\n}\n`,
+};
+
+function safeHighlight(code, lang) {
+  try {
+    const key = lang === "python" ? "python" : ["c", "cpp", "java"].includes(lang) ? "clike" : "javascript";
+    const grammar = languages[key] || languages.clike || languages.js;
+    return highlight(code, grammar, key);
+  } catch {
+    return code;
+  }
+}
 
 function getOrCreateClientLockId(examId) {
   const key = `eg_client_${examId}`;
@@ -61,6 +80,8 @@ const QuestionPalette = memo(function QuestionPalette({ questions, answers, curr
 export default function ExamRunner() {
   const { examId } = useParams();
   const navigate = useNavigate();
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const clientLockId = useMemo(() => getOrCreateClientLockId(examId), [examId]);
   const clientHeaders = useMemo(() => ({ "X-Exam-Client-Id": clientLockId }), [clientLockId]);
 
@@ -76,15 +97,22 @@ export default function ExamRunner() {
   const [sectionEndsAt, setSectionEndsAt] = useState(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
   const [advancingSection, setAdvancingSection] = useState(false);
   const [offline, setOffline] = useState(() => typeof navigator !== "undefined" && !navigator.onLine);
   const [needsFullscreen, setNeedsFullscreen] = useState(false);
   const [fsError, setFsError] = useState("");
-  const [agentRequired, setAgentRequired] = useState(true);
+  const [agentRequired, setAgentRequired] = useState(false);
   const [agentStatus, setAgentStatus] = useState("not_connected");
   const [agentToken, setAgentToken] = useState("");
   const [pairingBusy, setPairingBusy] = useState(false);
   const [agentError, setAgentError] = useState("");
+  const { preferred: agentArtifact } = useAgentInstallerInfo(Boolean(agentRequired && agentStatus !== "active"));
+  const [runningCode, setRunningCode] = useState(false);
+  const [runResult, setRunResult] = useState({});
+  const [customStdinOpen, setCustomStdinOpen] = useState(false);
+  const [customStdin, setCustomStdin] = useState({});
+  const [proctorWarning, setProctorWarning] = useState(null);
 
   const offsetRef = useRef(0);
   const dirtyRef = useRef(new Set());
@@ -95,6 +123,7 @@ export default function ExamRunner() {
   const flushTimerRef = useRef(null);
   const autoSubmittedRef = useRef(false);
   const autoAdvancedSecRef = useRef(-1);
+  const autoPairTriedRef = useRef(false);
 
   const hasSectionTimers = useMemo(() => Boolean(exam?.sections?.some((s) => s.timeLimitMinutes > 0)), [exam]);
 
@@ -118,7 +147,8 @@ export default function ExamRunner() {
     if (type !== "heartbeat" && lastSentRef.current[type] && now - lastSentRef.current[type] < 3000) return;
     lastSentRef.current[type] = now;
 
-    if (type === "heartbeat" || immediate) {
+    const isUrgentMedia = ["face_missing", "multiple_faces", "head_pose_away", "camera_obscured", "camera_lost", "audio_activity"].includes(type);
+    if (type === "heartbeat" || immediate || isUrgentMedia) {
       http.post("/security/events", { sessionId: session.id, type, meta, occurredAt: new Date(now).toISOString() }, { headers: clientHeaders }).catch(() => {});
       return;
     }
@@ -146,7 +176,6 @@ export default function ExamRunner() {
     return Promise.allSettled(promises);
   }, [session, clientHeaders]);
 
-  // Single-call start/resume with clientLockId & server section deadline
   useEffect(() => {
     http.post(`/attempts/${examId}/start`, { clientLockId }, { headers: clientHeaders }).then(({ data }) => {
       setSession(data.session);
@@ -169,32 +198,47 @@ export default function ExamRunner() {
         setSecRemaining(new Date(data.session.sectionEndsAt).getTime() - (Date.now() - offsetRef.current));
       }
       setNeedsFullscreen(Boolean(data.exam?.monitoring?.fullscreenRequired) && !document.fullscreenElement);
-      setAgentRequired(data.exam?.monitoring?.agentRequired !== false);
+      setAgentRequired(Boolean(data.exam?.monitoring?.agentRequired));
       setAgentStatus(data.session?.agentStatus || "not_connected");
       setAgentToken(data.agentPairingToken || "");
       setLoaded(true);
     }).catch((e) => {
       toast.error(apiError(e));
-      navigate("/candidate");
+      navigateRef.current("/candidate");
     });
-  }, [examId, clientLockId, clientHeaders, navigate]);
+  }, [examId, clientLockId, clientHeaders]);
 
   const submit = useCallback(async () => {
     if (!session || submitting) return;
     setSubmitting(true);
+    setSubmitError("");
     flushEventQueue();
-    await flushDirty();
-    if (inflightSavesRef.current.size > 0) {
-      await Promise.allSettled([...inflightSavesRef.current]);
-    }
     try {
+      await Promise.race([
+        (async () => {
+          await flushDirty();
+          if (inflightSavesRef.current.size > 0) {
+            await Promise.allSettled([...inflightSavesRef.current]);
+          }
+        })(),
+        new Promise((resolve) => setTimeout(resolve, 3500)),
+      ]);
       const { data } = await http.post(`/attempts/session/${session.id}/submit`, {}, { headers: clientHeaders });
+      setConfirmOpen(false);
       navigate("/candidate/submitted", { state: { summary: data.summary, examTitle: exam?.title } });
     } catch (e) {
-      toast.error(apiError(e));
+      const msg = apiError(e);
+      if (e?.response?.status === 409) {
+        toast.info(msg);
+        setConfirmOpen(false);
+        navigate("/candidate/submitted", { state: { summary: { questions: questions.length, pendingReview: 0 }, examTitle: exam?.title } });
+        return;
+      }
+      setSubmitError(msg);
+      toast.error(msg);
       setSubmitting(false);
     }
-  }, [session, submitting, flushEventQueue, flushDirty, clientHeaders, navigate, exam?.title]);
+  }, [session, submitting, flushEventQueue, flushDirty, clientHeaders, navigate, exam?.title, questions.length]);
 
   const advanceSection = useCallback(async () => {
     if (!session || advancingSection) return;
@@ -219,7 +263,7 @@ export default function ExamRunner() {
     if (!session) return;
     try {
       const { data } = await http.get(`/attempts/session/${session.id}/agent-status`, { headers: clientHeaders });
-      setAgentRequired(data.agentRequired !== false);
+      setAgentRequired(Boolean(data.agentRequired));
       setAgentStatus(data.agentStatus || "not_connected");
       if (data.agentStatus === "active") setAgentError("");
     } catch { /* ignore transient poll errors */ }
@@ -243,7 +287,7 @@ export default function ExamRunner() {
       toast.success("Desktop Companion Agent connected");
       await checkAgentStatus();
     } catch {
-      setAgentError("Could not reach local agent on http://127.0.0.1:47123. Start ExamGuard Agent (agent/start-agent.bat or npm start) or copy the CLI command below.");
+      setAgentError("Could not reach local agent on http://127.0.0.1:47123. Download & run the Desktop Agent installer first, or click Launch & Connect Agent if already installed.");
     } finally {
       setPairingBusy(false);
     }
@@ -251,12 +295,47 @@ export default function ExamRunner() {
 
   useEffect(() => {
     if (!session || !agentRequired) return undefined;
+    if (agentStatus !== "active" && agentToken && !autoPairTriedRef.current) {
+      autoPairTriedRef.current = true;
+      const apiBase = BACKEND_URL || window.location.origin;
+      fetch("http://127.0.0.1:47123/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: agentToken, apiUrl: apiBase }),
+      })
+        .then((r) => r.json().catch(() => ({})))
+        .then((json) => { if (json?.ok) checkAgentStatus(); })
+        .catch(() => {});
+    }
     const intervalMs = agentStatus === "active" ? 12000 : 2500;
     const t = setInterval(checkAgentStatus, intervalMs);
     return () => clearInterval(t);
-  }, [session, agentRequired, agentStatus, checkAgentStatus]);
+  }, [session, agentRequired, agentStatus, agentToken, checkAgentStatus]);
 
-  // Stable monitoring, server-time countdowns, autosave, and multi-tab hooks
+  useEffect(() => {
+    if (!session || typeof EventSource === "undefined") return undefined;
+    const es = new EventSource(`${SSE_URL}/api/attempts/session/${session.id}/stream`, { withCredentials: true });
+    es.addEventListener("proctor_warning", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        setProctorWarning({ message: d.message, issuedBy: d.issuedBy, issuedAt: d.issuedAt });
+        toast.warning(`Proctor notice: ${d.message}`);
+      } catch { /* ignore */ }
+    });
+    es.addEventListener("session_terminated", (ev) => {
+      let reason = "Exam session was closed by a proctor";
+      try {
+        const d = JSON.parse(ev.data);
+        if (d.reason) reason = d.reason;
+        toast.error(`Session ended by proctor: ${reason}`);
+      } catch {
+        toast.error(reason);
+      }
+      navigate("/candidate/submitted", { state: { summary: { questions: questions.length, pendingReview: 0 }, examTitle: exam?.title, terminatedReason: reason } });
+    });
+    return () => es.close();
+  }, [session, navigate, questions.length, exam?.title]);
+
   useEffect(() => {
     if (!session) return;
 
@@ -398,13 +477,12 @@ export default function ExamRunner() {
   };
 
   const setAnswer = useCallback((qid, patch) => {
-    setAnswers((a) => {
-      const defLang = questions.find((x) => x.id === qid)?.problem?.languages?.[0] || "javascript";
-      const next = { ...a, [qid]: { selected: null, code: "", language: defLang, text: "", ...a[qid], ...patch } };
-      answersRef.current = next;
-      return next;
-    });
+    const defLang = questions.find((x) => x.id === qid)?.problem?.languages?.[0] || "javascript";
+    const prev = answersRef.current[qid] || { selected: null, code: "", language: defLang, text: "" };
+    const next = { ...answersRef.current, [qid]: { ...prev, ...patch } };
+    answersRef.current = next;
     dirtyRef.current.add(qid);
+    setAnswers(next);
   }, [questions]);
 
   const selectQuestion = useCallback((idx) => {
@@ -412,6 +490,39 @@ export default function ExamRunner() {
     flushDirty();
     setCurrent(idx);
   }, [flushDirty, hasSectionTimers, questions, currentSection]);
+
+  const runExampleTests = useCallback(async (question, { useCustomInput = false } = {}) => {
+    if (!session || !question || runningCode) return;
+    const ans = answersRef.current[question.id] || {};
+    const code = ans.code || "";
+    const language = ans.language || question.problem?.languages?.[0] || "javascript";
+    if (!code.trim()) {
+      toast.error("Write some code first before running tests.");
+      return;
+    }
+    setRunningCode(true);
+    try {
+      await flushDirty();
+      const payload = { questionId: question.id, code, language };
+      if (useCustomInput) payload.customInput = String(customStdin[question.id] || "");
+      const { data } = await http.post(`/attempts/session/${session.id}/run-code`, payload, { headers: clientHeaders });
+      setRunResult((prev) => ({ ...prev, [question.id]: data }));
+      if (data.customRun) {
+        if (data.error) toast.error(data.error);
+        else toast.success("Custom input run finished");
+      } else if (data.passed === data.total && data.total > 0) {
+        toast.success(`All ${data.total} example test(s) passed!`);
+      } else if (data.error) {
+        toast.error(data.error);
+      } else {
+        toast.warning(`Passed ${data.passed} / ${data.total} example test(s)`);
+      }
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setRunningCode(false);
+    }
+  }, [session, runningCode, flushDirty, clientHeaders, customStdin]);
 
   const q = questions[current];
   const answeredCount = useMemo(() => questions.filter((x) => {
@@ -441,7 +552,7 @@ export default function ExamRunner() {
 
   return (
     <div className="min-h-screen bg-background" data-testid="exam-runner">
-      <header className="sticky top-0 z-30 border-b bg-background/95 backdrop-blur">
+      <header className="sticky top-0 z-40 border-b bg-background/95 backdrop-blur">
         <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
           <div className="min-w-0">
             <p className="truncate font-display font-bold" data-testid="runner-exam-title">{exam.title}</p>
@@ -469,7 +580,6 @@ export default function ExamRunner() {
         </div>
       </header>
 
-      {/* Strict Desktop Companion Agent Gate Overlay */}
       {agentRequired && agentStatus !== "active" && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm" data-testid="agent-gate-overlay">
           <div className="w-full max-w-lg rounded-2xl border bg-card p-7 shadow-2xl">
@@ -488,8 +598,8 @@ export default function ExamRunner() {
             </div>
 
             <div className="mt-4 rounded-xl border bg-muted/40 p-3.5 text-xs text-muted-foreground space-y-1.5">
-              <p><strong>Step 1:</strong> Launch <code className="rounded bg-muted px-1 py-0.5">agent/start-agent.bat</code> (Windows) or run <code className="rounded bg-muted px-1 py-0.5">npm start</code> inside <code className="rounded bg-muted px-1 py-0.5">agent/</code>.</p>
-              <p><strong>Step 2:</strong> Click <strong>Auto-Connect Local Agent</strong> below, or pair manually via CLI / <code className="rounded bg-muted px-1 py-0.5">http://127.0.0.1:47123</code>.</p>
+              <p><strong>1. First time on this PC?</strong> Download and open the <strong>ExamGuard Desktop Agent</strong> — it installs once, registers auto-launch, and connects automatically.</p>
+              <p><strong>2. Already installed?</strong> Click <strong>Launch &amp; Connect Agent</strong> below to wake and pair via <code className="rounded bg-muted px-1 py-0.5">examguard://</code>, or click <strong>Auto-Connect Local</strong>.</p>
             </div>
 
             {agentError && (
@@ -497,18 +607,33 @@ export default function ExamRunner() {
             )}
 
             <div className="mt-4 flex flex-wrap gap-2">
-              <Button onClick={pairLocalAgent} disabled={pairingBusy || !agentToken} className="flex-1 gap-2" data-testid="agent-auto-connect-button">
+              {agentArtifact?.available && (
+                <a
+                  href={resolveInstallerHref(agentArtifact.downloadUrl)}
+                  download
+                  data-testid="agent-download-button"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-primary/30 bg-primary/10 px-4 py-2 text-sm font-medium text-primary hover:bg-primary/15"
+                >
+                  <Download className="h-4 w-4" />
+                  Download Desktop Agent ({agentArtifact.label}{agentArtifact.sizeBytes ? ` · ${formatBytes(agentArtifact.sizeBytes)}` : ""})
+                </a>
+              )}
+              {agentToken && (
+                <a
+                  href={`examguard://pair?token=${encodeURIComponent(agentToken)}&api=${encodeURIComponent(BACKEND_URL || window.location.origin)}`}
+                  onClick={() => setTimeout(checkAgentStatus, 1800)}
+                  data-testid="agent-deeplink-button"
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+                >
+                  <ExternalLink className="h-4 w-4" /> Launch &amp; Connect Agent
+                </a>
+              )}
+              <Button onClick={pairLocalAgent} variant="outline" disabled={pairingBusy || !agentToken} className="gap-2" data-testid="agent-auto-connect-button">
                 {pairingBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlugZap className="h-4 w-4" />}
-                Auto-Connect Local Agent
+                Auto-Connect Local
               </Button>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={checkAgentStatus}
-                className="gap-1.5"
-                data-testid="agent-recheck-button"
-              >
-                <RefreshCw className="h-4 w-4" /> Check status
+              <Button type="button" variant="outline" onClick={checkAgentStatus} className="gap-1.5" data-testid="agent-recheck-button">
+                <RefreshCw className="h-4 w-4" /> Check
               </Button>
             </div>
 
@@ -536,7 +661,6 @@ export default function ExamRunner() {
         </div>
       )}
 
-      {/* Strict Fullscreen Gate Overlay when fullscreenRequired is enabled */}
       {needsFullscreen && !(agentRequired && agentStatus !== "active") && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm" data-testid="fullscreen-gate-overlay">
           <div className="max-w-md rounded-2xl border bg-card p-8 text-center shadow-2xl">
@@ -554,7 +678,18 @@ export default function ExamRunner() {
       )}
 
       <div className="mx-auto max-w-5xl px-4 pt-4">
-        <MediaMonitor onEvent={report} />
+        {proctorWarning && (
+          <div className="mb-3 flex items-start justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900" data-testid="proctor-warning-banner">
+            <div>
+              <p className="font-semibold">Live message from exam proctor ({proctorWarning.issuedBy || "HR Proctor"})</p>
+              <p className="mt-0.5">{proctorWarning.message}</p>
+            </div>
+            <button type="button" onClick={() => setProctorWarning(null)} aria-label="Dismiss warning" className="text-amber-700 hover:text-amber-950">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+        <MediaMonitor sessionId={session.id} onEvent={report} />
       </div>
 
       <div className="mx-auto grid max-w-5xl gap-6 px-4 py-6 lg:grid-cols-[1fr_220px]">
@@ -601,23 +736,118 @@ export default function ExamRunner() {
                   ))}
                 </div>
               )}
-              <div className="flex items-center gap-2">
-                <label className="text-xs text-muted-foreground">Language:</label>
-                <select data-testid="runner-language-select" value={answers[q.id]?.language || q.problem?.languages?.[0] || "javascript"} onChange={(e) => setAnswer(q.id, { language: e.target.value })} className="rounded-lg border px-2 py-1.5 text-sm">
-                  {(q.problem?.languages || ["javascript"]).map((l) => <option key={l} value={l}>{l}</option>)}
-                </select>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <label className="text-xs text-muted-foreground">Language:</label>
+                  <select
+                    data-testid="runner-language-select"
+                    value={answers[q.id]?.language || q.problem?.languages?.[0] || "javascript"}
+                    onChange={(e) => setAnswer(q.id, { language: e.target.value })}
+                    className="rounded-lg border px-2 py-1.5 text-sm"
+                  >
+                    {(q.problem?.languages || ["javascript"]).map((l) => <option key={l} value={l}>{l}</option>)}
+                  </select>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="load-template-button"
+                    onClick={() => {
+                      const lang = answers[q.id]?.language || q.problem?.languages?.[0] || "javascript";
+                      setAnswer(q.id, { code: CODE_TEMPLATES[lang] || CODE_TEMPLATES.javascript, language: lang });
+                    }}
+                  >
+                    Load starter template
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="toggle-custom-stdin-button"
+                    onClick={() => setCustomStdinOpen((v) => !v)}
+                  >
+                    Custom stdin
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={runningCode}
+                    data-testid="run-code-button"
+                    onClick={() => runExampleTests(q)}
+                    className="gap-1.5"
+                  >
+                    {runningCode ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                    Run code
+                  </Button>
+                </div>
               </div>
+              {customStdinOpen && (
+                <div className="rounded-lg border bg-muted/30 p-3 space-y-2" data-testid="custom-stdin-panel">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-medium text-muted-foreground">Custom Stdin Input (scratch test)</label>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={runningCode}
+                      data-testid="run-custom-stdin-button"
+                      onClick={() => runExampleTests(q, { useCustomInput: true })}
+                    >
+                      Run custom input
+                    </Button>
+                  </div>
+                  <textarea
+                    rows={3}
+                    data-testid="custom-stdin-textarea"
+                    value={customStdin[q.id] || ""}
+                    onChange={(e) => setCustomStdin((prev) => ({ ...prev, [q.id]: e.target.value }))}
+                    className="w-full rounded-md border bg-background p-2 font-mono text-xs"
+                    placeholder="Enter stdin lines here..."
+                  />
+                </div>
+              )}
               <div className="code-editor-wrapper" data-testid="runner-code-editor">
                 <Editor
                   value={answers[q.id]?.code || ""}
                   onValueChange={(code) => setAnswer(q.id, { code })}
-                  highlight={(code) => highlight(code, languages[answers[q.id]?.language === "python" ? "python" : "javascript"] || languages.js, answers[q.id]?.language === "python" ? "python" : "javascript")}
+                  highlight={(code) => safeHighlight(code, answers[q.id]?.language || q.problem?.languages?.[0] || "javascript")}
                   padding={12}
                   className="code-editor"
-                  placeholder="// write your solution here"
+                  placeholder="// write your solution here (read stdin with fs.readFileSync(0, 'utf8') in JS or sys.stdin.read() in Python)"
                 />
               </div>
-              <p className="text-xs text-muted-foreground">Hidden test cases run in an isolated sandbox after submission. Time limit per case: {q.problem?.timeLimitSeconds || 5}s.</p>
+              {runResult[q.id] && (
+                <div className="space-y-2 rounded-lg border bg-muted/30 p-3 text-xs" data-testid="code-run-results">
+                  <div className="flex items-center justify-between font-semibold">
+                    <span>{runResult[q.id].customRun ? "Custom Stdin Output" : "Example Test Output Comparison"}</span>
+                    {!runResult[q.id].customRun && (
+                      <span className={runResult[q.id].passed === runResult[q.id].total && runResult[q.id].total > 0 ? "text-emerald-700" : "text-amber-700"}>
+                        Passed {runResult[q.id].passed} / {runResult[q.id].total}
+                      </span>
+                    )}
+                  </div>
+                  {runResult[q.id].error && <p className="text-destructive">{runResult[q.id].error}</p>}
+                  {(runResult[q.id].results || []).map((r) => (
+                    <div key={r.index} className={`rounded border p-2.5 font-mono ${runResult[q.id].customRun ? "border-slate-300 bg-background" : r.passed ? "border-emerald-300 bg-emerald-50/70" : "border-red-300 bg-red-50/70"}`}>
+                      <div className="mb-1 flex items-center justify-between font-sans font-semibold">
+                        <span>{runResult[q.id].customRun ? "Scratch Run" : `Example ${r.index}`}</span>
+                        {!runResult[q.id].customRun && (
+                          <span className={r.passed ? "text-emerald-700" : "text-red-700"}>
+                            {r.passed ? "PASS" : r.timedOut ? "TIMEOUT" : "WRONG ANSWER"}
+                          </span>
+                        )}
+                      </div>
+                      <p className="whitespace-pre-wrap text-muted-foreground">Input: {r.input || "(empty)"}</p>
+                      {!runResult[q.id].customRun && <p className="whitespace-pre-wrap">Expected: {r.expected || "(empty)"}</p>}
+                      <p className="whitespace-pre-wrap">Actual:   {r.actual || "(empty)"}</p>
+                      {r.stderr && <p className="mt-1 whitespace-pre-wrap text-destructive">Stderr: {r.stderr}</p>}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <p className="text-xs text-muted-foreground">Hidden test cases run automatically on submission and compare normalized stdout. Time limit per case: {q.problem?.timeLimitSeconds || 5}s.</p>
             </div>
           )}
 
@@ -670,13 +900,24 @@ export default function ExamRunner() {
         />
       </div>
 
-      <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+      <AlertDialog open={confirmOpen} onOpenChange={(v) => { if (!submitting) { setConfirmOpen(v); setSubmitError(""); } }}>
         <AlertDialogContent>
-          <AlertDialogHeader><AlertDialogTitle data-testid="submit-confirm-title">Submit your examination?</AlertDialogTitle>
-            <AlertDialogDescription>You have answered {answeredCount} of {questions.length} questions. Submission is final — you cannot return.</AlertDialogDescription></AlertDialogHeader>
+          <AlertDialogHeader>
+            <AlertDialogTitle data-testid="submit-confirm-title">Submit your examination?</AlertDialogTitle>
+            <AlertDialogDescription>
+              You have answered {answeredCount} of {questions.length} questions. Submission is final — you cannot return.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {submitError && (
+            <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive" data-testid="submit-error-banner">
+              {submitError}
+            </p>
+          )}
           <AlertDialogFooter>
-            <AlertDialogCancel data-testid="submit-cancel-button">Keep working</AlertDialogCancel>
-            <AlertDialogAction onClick={submit} disabled={submitting} data-testid="submit-confirm-button">{submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : "Submit now"}</AlertDialogAction>
+            <AlertDialogCancel disabled={submitting} data-testid="submit-cancel-button">Keep working</AlertDialogCancel>
+            <Button type="button" onClick={submit} disabled={submitting} data-testid="submit-confirm-button" className="gap-2">
+              {submitting ? <><Loader2 className="h-4 w-4 animate-spin" /> Submitting…</> : "Submit now"}
+            </Button>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

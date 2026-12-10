@@ -133,6 +133,11 @@ let webpackConfig = {
         ],
       };
 
+      webpackConfig.ignoreWarnings = [
+        ...(webpackConfig.ignoreWarnings || []),
+        { module: /@vladmandic[\\/]face-api|@tensorflow/ },
+      ];
+
       // Add health check plugin to webpack if enabled
       if (config.enableHealthCheck && healthPluginInstance) {
         webpackConfig.plugins.push(healthPluginInstance);

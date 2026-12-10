@@ -25,11 +25,11 @@ function validateQuestionPayload(type, body) {
   } else if (type === 'coding') {
     const p = body.problem || {};
     if (!p.statement || !String(p.statement).trim()) throw new HttpError(400, 'Coding problem statement is required');
-    const examples = (p.examples || []).filter((e) => e && String(e.input || '').length || String(e.output || '').length);
+    const examples = (p.examples || []).filter((e) => e && (String(e.input || '').length || String(e.output || '').length));
     if (!examples.length) throw new HttpError(400, 'Add at least one example input and output');
     const languages = (p.languages || []).filter((l) => evaluator.SUPPORTED_LANGUAGES.includes(l));
     if (!languages.length) throw new HttpError(400, 'Select at least one supported programming language');
-    const testCases = (body.testCases || []).filter((t) => t && String(t.input || '').length && String(t.output || '').length);
+    const testCases = (body.testCases || []).filter((t) => t && String(t.output || '').length);
     if (!testCases.length) throw new HttpError(400, 'Add at least one test case');
     out.problem = {
       statement: String(p.statement),
@@ -40,7 +40,7 @@ function validateQuestionPayload(type, body) {
       languages,
       timeLimitSeconds: Math.min(Math.max(Number(p.timeLimitSeconds) || 5, 1), 15),
     };
-    out.testCases = testCases.map((t) => ({ input: String(t.input), output: String(t.output), hidden: t.hidden !== false }));
+    out.testCases = testCases.map((t) => ({ input: String(t.input || ''), output: String(t.output), hidden: t.hidden !== false }));
   } else if (type === 'descriptive') {
     out.modelAnswer = String(body.modelAnswer || '');
   }

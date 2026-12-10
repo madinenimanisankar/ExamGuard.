@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 const auth = require('../controllers/authController');
 const exams = require('../controllers/examController');
 const questions = require('../controllers/questionController');
+const questionBank = require('../controllers/questionBankController');
 const invitations = require('../controllers/invitationController');
 const attempts = require('../controllers/attemptController');
 const security = require('../controllers/securityController');
@@ -84,6 +85,15 @@ router.put('/exams/:examId/questions/reorder', questions.reorder);
 router.put('/exams/:examId/questions/:id', questions.update);
 router.delete('/exams/:examId/questions/:id', questions.remove);
 
+// ---- HR: bulk import & company question bank ----
+router.post('/exams/:examId/questions/bulk-import', questionBank.bulkImport);
+router.post('/exams/:examId/questions/from-bank', questionBank.addFromBank);
+router.post('/exams/:examId/questions/to-bank', questionBank.addToBankFromExam);
+router.get('/question-bank', requireAuth, requireHr, questionBank.listBank);
+router.post('/question-bank', requireAuth, requireHr, questionBank.createBankQuestion);
+router.put('/question-bank/:id', requireAuth, requireHr, questionBank.updateBankQuestion);
+router.delete('/question-bank/:id', requireAuth, requireHr, questionBank.deleteBankQuestion);
+
 // ---- HR: invitations ----
 router.post('/exams/:examId/invitations', invitations.send);
 router.get('/exams/:examId/invitations', invitations.list);
@@ -93,16 +103,20 @@ router.post('/exams/:examId/invitations/:id/resend', invitations.resend);
 router.post('/exams/:examId/invitations/:id/revoke', invitations.revoke);
 
 // ---- HR: security monitoring ----
-router.post('/exams/:examId/security/simulate', security.simulate);
 // Layer A/C: candidate browser events
 router.post('/security/events', requireAuth, requireRole('candidate'), eventLimiter, security.postEvent);
 router.post('/security/events/batch', requireAuth, requireRole('candidate'), eventLimiter, security.postBatch);
 router.get('/security/stream', requireAuth, requireHr, security.stream);
 router.get('/security/alerts', requireAuth, requireHr, security.alerts);
+router.get('/security/alerts/export', requireAuth, requireHr, security.exportAlerts);
+router.post('/security/alerts/bulk-review', requireAuth, requireHr, security.bulkReview);
 router.get('/security/alerts/:id', requireAuth, requireHr, security.alertDetail);
 router.post('/security/alerts/:id/review', requireAuth, requireHr, security.review);
 router.get('/security/sessions', requireAuth, requireHr, security.sessions);
 router.get('/security/sessions/:sessionId/events', requireAuth, requireHr, security.sessionEvents);
+router.get('/security/sessions/:sessionId/media', requireAuth, requireHr, security.sessionMedia);
+router.post('/security/sessions/:sessionId/warn', requireAuth, requireHr, security.warnSession);
+router.post('/security/sessions/:sessionId/terminate', requireAuth, requireHr, security.terminateSession);
 
 // ---- Results ----
 router.get('/results/exams/:examId', requireAuth, requireHr, scopedExam, results.forExam);
@@ -114,15 +128,21 @@ router.get('/results/sessions/:sessionId', requireAuth, requireHr, results.forSe
 // ---- Candidate attempts ----
 router.post('/attempts/:examId/start', requireAuth, requireRole('candidate'), attempts.start);
 router.get('/attempts/session/:id', requireAuth, requireRole('candidate'), attempts.getSession);
+router.get('/attempts/session/:id/stream', requireAuth, requireRole('candidate'), attempts.stream);
 router.get('/attempts/session/:id/agent-status', requireAuth, requireRole('candidate'), attempts.agentStatus);
 router.post('/attempts/session/:id/agent-token', requireAuth, requireRole('candidate'), attempts.agentToken);
 router.put('/attempts/session/:id/answers', requireAuth, requireRole('candidate'), attempts.saveAnswer);
+router.post('/attempts/session/:id/run-code', requireAuth, requireRole('candidate'), eventLimiter, attempts.runCode);
+router.post('/attempts/session/:id/media/presign', requireAuth, requireRole('candidate'), attempts.presignMedia);
+router.post('/attempts/session/:id/media', requireAuth, requireRole('candidate'), attempts.saveMedia);
 router.post('/attempts/session/:id/next-section', requireAuth, requireRole('candidate'), attempts.nextSection);
 router.post('/attempts/session/:id/submit', requireAuth, requireRole('candidate'), attempts.submit);
 router.get('/attempts/my', requireAuth, requireRole('candidate'), attempts.myRegistrations);
 router.get('/attempts/my-result/:examId', requireAuth, requireRole('candidate'), attempts.myResult);
 
-// ---- Desktop Companion Agent (signed session-scoped JWT) ----
+// ---- Desktop Companion Agent (downloadable installers & signed telemetry) ----
+router.get('/agent/installer-info', agent.installerInfo);
+router.get('/agent/download/:platform', agent.downloadInstaller);
 router.post('/agent/heartbeat', requireAgentAuth, agent.heartbeat);
 router.post('/agent/telemetry', eventLimiter, requireAgentAuth, agent.telemetry);
 

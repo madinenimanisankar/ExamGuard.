@@ -209,7 +209,7 @@ exports.updateMonitoring = asyncHandler(async (req, res) => {
     ...req.exam.monitoring.toObject(),
     fullscreenRequired: Boolean(monitoring.fullscreenRequired),
     agentRequired: monitoring.agentRequired == null ? req.exam.monitoring.agentRequired : Boolean(monitoring.agentRequired),
-    simulatorEnabled: monitoring.simulatorEnabled == null ? req.exam.monitoring.simulatorEnabled : Boolean(monitoring.simulatorEnabled),
+    simulatorEnabled: false,
     weights: { ...req.exam.monitoring.weights.toObject(), ...(monitoring.weights || {}) },
     thresholds: { medium, high, critical },
     prohibitedList: monitoring.prohibitedList ?? req.exam.monitoring.prohibitedList,

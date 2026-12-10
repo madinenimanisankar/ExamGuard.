@@ -104,7 +104,7 @@ describe('Phase 2 (P1) Exam Attempts, Submissions & Security Engine Suite', () =
       endAt: new Date(Date.now() + 3600000),
       durationMinutes: 30,
       sections: [],
-      monitoring: { fullscreenRequired: false },
+      monitoring: { fullscreenRequired: false, agentRequired: true },
       resultVisibility: 'immediate',
       resultsReleased: false,
     };

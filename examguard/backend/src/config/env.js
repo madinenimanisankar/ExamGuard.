@@ -27,6 +27,9 @@ const env = {
   pythonCmd: process.env.PYTHON_CMD || (process.platform === 'win32' ? 'python' : 'python3'),
   nodeCmd: process.env.NODE_CMD || 'node',
   displayTz: process.env.DISPLAY_TZ || 'Asia/Kolkata',
+  agentDownloadWinUrl: process.env.AGENT_DOWNLOAD_WIN_URL || '',
+  agentDownloadMacUrl: process.env.AGENT_DOWNLOAD_MAC_URL || '',
+  agentDownloadLinuxUrl: process.env.AGENT_DOWNLOAD_LINUX_URL || '',
 };
 
 const VALID_EMAIL_PROVIDERS = ['console', 'smtp', 'resend', 'brevo'];

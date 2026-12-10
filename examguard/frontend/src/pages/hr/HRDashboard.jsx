@@ -1,31 +1,54 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
-import http, { apiError, cachedGet, getCachedSync } from "@/utils/api";
+import http, { apiError, cachedGet, getCachedSync, invalidateCache } from "@/utils/api";
 import { useAuth } from "@/context/AuthContext";
 import { PageHead, StatusPill, Empty } from "@/components/bits";
 import { Button } from "@/components/ui/button";
-import { Plus, ClipboardList, Radar, Users, FileText, Mail } from "lucide-react";
+import { Plus, ClipboardList, Radar, Users, FileText, Mail, Pencil, Trash2, XCircle } from "lucide-react";
 
 export default function HRDashboard() {
   const { user, company } = useAuth();
   const [exams, setExams] = useState(() => getCachedSync("/exams", 60000)?.exams || null);
 
-  useEffect(() => {
-    let active = true;
-    cachedGet("/exams", { ttlMs: 10000 })
+  const loadExams = useCallback((force = false) => {
+    cachedGet("/exams", { ttlMs: 10000, force })
       .then(({ data, fromCache }) => {
-        if (!active) return;
         setExams(data.exams);
-        if (fromCache) {
+        if (fromCache && !force) {
           cachedGet("/exams", { force: true }).then((fresh) => {
-            if (active) setExams(fresh.data.exams);
+            setExams(fresh.data.exams);
           }).catch(() => {});
         }
       })
       .catch((e) => toast.error(apiError(e)));
-    return () => { active = false; };
   }, []);
+
+  useEffect(() => {
+    loadExams(false);
+  }, [loadExams]);
+
+  const closeExam = async (exam) => {
+    try {
+      await http.post(`/exams/${exam._id}/close`);
+      toast.success("Examination closed");
+      invalidateCache("/exams");
+      loadExams(true);
+    } catch (e) {
+      toast.error(apiError(e));
+    }
+  };
+
+  const deleteDraft = async (exam) => {
+    try {
+      await http.delete(`/exams/${exam._id}`);
+      toast.success("Draft examination deleted");
+      invalidateCache("/exams");
+      loadExams(true);
+    } catch (e) {
+      toast.error(apiError(e));
+    }
+  };
 
   const resendVerification = async () => {
     try {
@@ -101,6 +124,21 @@ export default function HRDashboard() {
                 <Link to={`/hr/exams/${exam._id}/invitations`} data-testid={`exam-link-invitations-${exam._id}`} className="rounded-lg border px-3 py-1.5 hover:bg-accent">Invitations</Link>
                 <Link to={`/hr/exams/${exam._id}/monitor`} data-testid={`exam-link-monitor-${exam._id}`} className="rounded-lg border px-3 py-1.5 hover:bg-accent">Monitor</Link>
                 <Link to={`/hr/exams/${exam._id}/results`} data-testid={`exam-link-results-${exam._id}`} className="rounded-lg border px-3 py-1.5 hover:bg-accent">Results</Link>
+                {exam.status !== "closed" && (
+                  <Link to={`/hr/exams/${exam._id}/edit`} data-testid={`exam-link-edit-${exam._id}`} className="inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 hover:bg-accent">
+                    <Pencil className="h-3 w-3" /> Edit
+                  </Link>
+                )}
+                {exam.status === "published" && (
+                  <button type="button" onClick={() => closeExam(exam)} data-testid={`exam-close-${exam._id}`} className="inline-flex items-center gap-1 rounded-lg border border-amber-200 px-3 py-1.5 text-amber-800 hover:bg-amber-50">
+                    <XCircle className="h-3 w-3" /> Close
+                  </button>
+                )}
+                {exam.status === "draft" && (
+                  <button type="button" onClick={() => deleteDraft(exam)} data-testid={`exam-delete-${exam._id}`} className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-3 py-1.5 text-destructive hover:bg-red-50">
+                    <Trash2 className="h-3 w-3" /> Delete
+                  </button>
+                )}
               </div>
               <p className="mt-3 text-xs text-muted-foreground">{exam.totalMarks} marks · {exam.durationMinutes} min · {exam.questionTypes.join(" + ")}</p>
             </div>

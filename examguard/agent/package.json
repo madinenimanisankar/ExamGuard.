@@ -4,9 +4,19 @@
   "description": "ExamGuard Desktop Companion Agent for OS-level remote desktop and prohibited application detection (Parsec, TightVNC, AnyDesk, TeamViewer, RustDesk, RDP).",
   "private": true,
   "main": "index.js",
+  "bin": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test tests/scanner.test.js"
+    "setup:windows": "node setup-windows.js",
+    "uninstall:windows": "node uninstall-windows.js",
+    "test": "node --test tests/scanner.test.js",
+    "build:exe": "npx --yes @yao-pkg/pkg index.js --targets node22-win-x64 --output dist/examguard-agent.exe",
+    "build:installer": "node installer/build-installer.js",
+    "build:mac": "npx --yes @yao-pkg/pkg index.js --targets node22-macos-arm64 --output dist/examguard-agent-mac",
+    "build:linux": "npx --yes @yao-pkg/pkg index.js --targets node22-linux-x64 --output dist/examguard-agent-linux"
+  },
+  "pkg": {
+    "assets": ["scanner.js", "setup-windows.js"]
   },
   "engines": {
     "node": ">=18.0.0"

@@ -1,10 +1,188 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { apiError, cachedGet } from "@/utils/api";
+import { formatBytes, resolveInstallerHref, useAgentInstallerInfo } from "@/utils/agentInstaller";
 import { PageHead, StatusPill } from "@/components/bits";
 import { Button } from "@/components/ui/button";
-import { ClipboardList, Timer, ShieldAlert, PlayCircle } from "lucide-react";
+import { ClipboardList, Timer, ShieldAlert, PlayCircle, CheckCircle2, AlertCircle, Camera, Mic, Monitor, Zap, Loader2, Download, ExternalLink } from "lucide-react";
+
+const AGENT_HEALTH_URL = "http://127.0.0.1:47123/health";
+
+async function probeLocalAgentHealth() {
+  const controller = new AbortController();
+  const tid = setTimeout(() => controller.abort(), 2000);
+  try {
+    const res = await fetch(AGENT_HEALTH_URL, { signal: controller.signal, mode: "cors" });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(tid);
+  }
+}
+
+function PreExamChecks({ exam, reg, onReady }) {
+  const [checks, setChecks] = useState([
+    { id: "camera", label: "Camera check (optional readiness)", description: "Test webcam permissions before timer starts", status: "pending", required: false },
+    { id: "microphone", label: "Microphone check (optional readiness)", description: "Test microphone permissions before timer starts", status: "pending", required: false },
+    { id: "agent", label: "Desktop Companion Agent", description: "Checks whether the local OS monitor is listening", status: "pending", required: Boolean(exam.monitoring?.agentRequired) },
+    { id: "fullscreen", label: "Fullscreen support", description: "Verify browser fullscreen capability", status: "pending", required: Boolean(exam.monitoring?.fullscreenRequired) },
+  ]);
+  const [running, setRunning] = useState(false);
+  const agentRequired = Boolean(exam.monitoring?.agentRequired);
+  const { preferred: agentArtifact } = useAgentInstallerInfo(agentRequired);
+
+  const runChecks = useCallback(async () => {
+    setRunning(true);
+    const next = [
+      { id: "camera", label: "Camera check (optional readiness)", description: "Test webcam permissions before timer starts", status: "checking", required: false },
+      { id: "microphone", label: "Microphone check (optional readiness)", description: "Test microphone permissions before timer starts", status: "pending", required: false },
+      { id: "agent", label: "Desktop Companion Agent", description: "Checks whether the local OS monitor is listening", status: "pending", required: agentRequired },
+      { id: "fullscreen", label: "Fullscreen support", description: "Verify browser fullscreen capability", status: "pending", required: Boolean(exam.monitoring?.fullscreenRequired) },
+    ];
+    setChecks([...next]);
+
+    if (navigator.mediaDevices?.getUserMedia) {
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        s.getTracks().forEach((t) => t.stop());
+        next[0] = { ...next[0], status: "passed" };
+      } catch {
+        next[0] = { ...next[0], status: "optional_skipped", error: "Camera not granted (optional)" };
+      }
+      setChecks([...next]);
+
+      next[1] = { ...next[1], status: "checking" };
+      setChecks([...next]);
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+        s.getTracks().forEach((t) => t.stop());
+        next[1] = { ...next[1], status: "passed" };
+      } catch {
+        next[1] = { ...next[1], status: "optional_skipped", error: "Microphone not granted (optional)" };
+      }
+    } else {
+      next[0] = { ...next[0], status: "optional_skipped" };
+      next[1] = { ...next[1], status: "optional_skipped" };
+    }
+    setChecks([...next]);
+
+    if (agentRequired) {
+      next[2] = { ...next[2], status: "checking" };
+      setChecks([...next]);
+      const up = await probeLocalAgentHealth();
+      next[2] = up
+        ? { ...next[2], status: "passed", error: undefined }
+        : { ...next[2], status: "failed", error: "Not detected on 127.0.0.1:47123 — download & run the installer below, or launch it on the next screen" };
+    } else {
+      next[2] = { ...next[2], status: "optional_skipped" };
+    }
+    setChecks([...next]);
+
+    if (exam.monitoring?.fullscreenRequired) {
+      const supported = Boolean(document.documentElement?.requestFullscreen);
+      next[3] = supported
+        ? { ...next[3], status: "passed" }
+        : { ...next[3], status: "failed", error: "Fullscreen API unavailable" };
+    } else {
+      next[3] = { ...next[3], status: "optional_skipped" };
+    }
+    setChecks([...next]);
+    setRunning(false);
+  }, [agentRequired, exam.monitoring?.fullscreenRequired]);
+
+  useEffect(() => {
+    runChecks();
+  }, [runChecks]);
+
+  const agentStatus = checks.find((c) => c.id === "agent")?.status;
+  useEffect(() => {
+    if (!agentRequired || agentStatus === "passed" || agentStatus === "checking" || agentStatus === "pending") {
+      return undefined;
+    }
+    const timer = setInterval(async () => {
+      const up = await probeLocalAgentHealth();
+      if (up) {
+        setChecks((prev) =>
+          prev.map((c) => (c.id === "agent" ? { ...c, status: "passed", error: undefined } : c))
+        );
+      }
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [agentRequired, agentStatus]);
+
+  const iconForStatus = (status) => {
+    if (status === "passed") return <CheckCircle2 className="h-5 w-5 text-emerald-600" />;
+    if (status === "failed") return <AlertCircle className="h-5 w-5 text-amber-600" />;
+    if (status === "checking") return <Loader2 className="h-5 w-5 text-primary animate-spin" />;
+    return <Zap className="h-5 w-5 text-slate-400" />;
+  };
+
+  const iconForCheck = (id) => {
+    if (id === "camera") return <Camera className="h-5 w-5" />;
+    if (id === "microphone") return <Mic className="h-5 w-5" />;
+    if (id === "agent") return <Zap className="h-5 w-5" />;
+    return <Monitor className="h-5 w-5" />;
+  };
+
+  return (
+    <div className="space-y-4 rounded-xl border bg-card p-5" data-testid="pre-exam-checks">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="font-display font-semibold flex items-center gap-2 text-sm">
+          <ShieldAlert className="h-4 w-4 text-primary" /> Pre-Exam System &amp; Device Check
+        </h3>
+        <Button type="button" variant="outline" size="sm" onClick={runChecks} disabled={running}>
+          Re-check
+        </Button>
+      </div>
+      <div className="space-y-2.5" data-testid="checks-list">
+        {checks.map((check) => (
+          <div key={check.id} className="flex items-center gap-3 rounded-lg border px-3 py-2.5 text-xs" data-testid={`check-${check.id}`}>
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
+              {iconForCheck(check.id)}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className="font-medium text-foreground">{check.label}</span>
+                <span className={`rounded-full px-2 py-0.5 text-[10px] ${check.required ? "bg-amber-100 text-amber-800" : "bg-muted text-muted-foreground"}`}>
+                  {check.required ? "Required" : "Optional"}
+                </span>
+              </div>
+              {check.error && <p className="mt-0.5 text-amber-700">{check.error}</p>}
+              {check.id === "agent" && agentRequired && check.status !== "passed" && (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  {agentArtifact?.available && (
+                    <a
+                      href={resolveInstallerHref(agentArtifact.downloadUrl)}
+                      download
+                      data-testid="instructions-agent-download"
+                      className="inline-flex items-center gap-1.5 rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary/90"
+                    >
+                      <Download className="h-3 w-3" />
+                      Download Agent ({agentArtifact.label}{agentArtifact.sizeBytes ? ` · ${formatBytes(agentArtifact.sizeBytes)}` : ""})
+                    </a>
+                  )}
+                  <a
+                    href="examguard://wake"
+                    data-testid="instructions-agent-wake"
+                    className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-accent"
+                  >
+                    <ExternalLink className="h-3 w-3" /> Wake Installed Agent
+                  </a>
+                </div>
+              )}
+            </div>
+            {iconForStatus(check.status)}
+          </div>
+        ))}
+      </div>
+      <Button size="lg" className="w-full gap-2" onClick={onReady} data-testid="instructions-start-button">
+        <PlayCircle className="h-5 w-5" /> {reg.session ? "Resume examination" : "Start examination"}
+      </Button>
+    </div>
+  );
+}
 
 export default function ExamInstructions() {
   const { examId } = useParams();
@@ -22,6 +200,7 @@ export default function ExamInstructions() {
   if (!reg) return <p className="py-16 text-center text-sm text-muted-foreground" data-testid="instructions-loading">Loading…</p>;
 
   const exam = reg.exam;
+  const hasChecks = Boolean(exam.monitoring?.fullscreenRequired || exam.monitoring?.agentRequired);
 
   return (
     <div className="mx-auto max-w-2xl" data-testid="exam-instructions-page">
@@ -49,18 +228,22 @@ export default function ExamInstructions() {
             <li>The timer starts when you press Start and is controlled by the server — refreshing will not pause it.</li>
             <li>Answers autosave; if you are disconnected, reopen the exam and resume.</li>
             <li>You can submit only once. Unanswered questions score zero (negative marking applies if configured).</li>
-            <li>Fullscreen mode is enforced during the exam; exiting fullscreen pauses interaction until you re-enter.</li>
-            <li>Optional camera &amp; microphone check runs locally in your browser with your consent — no video or audio is recorded or uploaded.</li>
-            <li><strong>Desktop Companion Agent Required:</strong> Before answering questions, launch the ExamGuard Companion Agent (<code className="rounded bg-muted px-1">agent/start-agent.bat</code> or <code className="rounded bg-muted px-1">npm start</code>) so active OS processes and sockets can be checked for remote-control software (Parsec, TightVNC, AnyDesk, TeamViewer, RDP).</li>
+            <li>If full-screen mode is required by the exam, exiting full screen pauses interaction until you re-enter.</li>
+            <li>Optional camera, face/head-pose &amp; microphone proctoring requests explicit consent and saves snapshots/short audio-video clips for authorized reviewer inspection.</li>
+            <li>Desktop Companion Agent is optional unless explicitly required by the examination administrator.</li>
             <li>Do not leave the exam tab. Use one device for the entire exam.</li>
           </ul>
         </div>
 
-        <Link to={`/candidate/exam/${examId}/run`} data-testid="instructions-start-link">
-          <Button size="lg" className="w-full gap-2" data-testid="instructions-start-button">
-            <PlayCircle className="h-5 w-5" /> {reg.session ? "Resume examination" : "Start examination"}
-          </Button>
-        </Link>
+        {hasChecks ? (
+          <PreExamChecks exam={exam} reg={reg} onReady={() => navigate(`/candidate/exam/${examId}/run`)} />
+        ) : (
+          <Link to={`/candidate/exam/${examId}/run`} data-testid="instructions-start-link">
+            <Button size="lg" className="w-full gap-2" data-testid="instructions-start-button">
+              <PlayCircle className="h-5 w-5" /> {reg.session ? "Resume examination" : "Start examination"}
+            </Button>
+          </Link>
+        )}
       </div>
     </div>
   );

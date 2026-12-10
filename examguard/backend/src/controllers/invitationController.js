@@ -180,6 +180,10 @@ exports.lookup = asyncHandler(async (req, res) => {
       durationMinutes: exam.durationMinutes,
       questionTypes: exam.questionTypes,
       negativeMarking: exam.negativeMarking,
+      monitoring: {
+        fullscreenRequired: Boolean(exam.monitoring?.fullscreenRequired),
+        agentRequired: Boolean(exam.monitoring?.agentRequired),
+      },
       status: exam.status,
     },
     companyName: company.name,

@@ -1,6 +1,6 @@
 # ExamGuard Progressive Load Testing
 
-Zero-dependency Node HTTP/HTTPS load-testing utility for verifying local or authorized staging deployments across progressive stages (`100`, `500`, `1,000`, `5,000`, `10,000` requests/virtual users).
+Zero-dependency Node HTTP/HTTPS load-testing utility for verifying local or authorized staging deployments across progressive stages (`100`, `500`, `1,000`, `5,000`, `10,000` requests/virtual users) and stateful candidate flows (`--scenario full`).
 
 > **Safety notice:** Run only against your local server (`http://localhost:5000`) or your own authorized staging environment.
 
@@ -21,10 +21,13 @@ node loadtest/load_test.js --url http://localhost:5000 --stage 5000 --concurrenc
 
 # Stage 5: 10,000 virtual users (recommended across multi-instance deployment + MongoDB Atlas + Redis)
 node loadtest/load_test.js --url http://localhost:5000 --stage 10000 --concurrency 250 --endpoint /api/ready
+
+# Stateful Exam Flow (login -> /attempts/my -> start -> save answer -> security events batch [+ optional --submit])
+node loadtest/load_test.js --url http://localhost:5000 --scenario full --stage 100 --concurrency 20 --email candidate@example.com --password YourPassword
 ```
 
 ## Measured Metrics
-- `throughputRps`: Completed HTTP requests per second
+- `throughputRps`: Completed HTTP requests / workflows per second
 - `errorCount` / `errorRatePct`: Non-2xx/3xx or timeout failures
 - `latencyMs`: `min`, `p50`, `p95`, `p99`, `max` in milliseconds
-- `statusCounts`: Breakdown of returned HTTP status codes
+- `statusCounts`: Breakdown of returned HTTP status codes (e.g. `200`, `start_200`, `submit_200`)

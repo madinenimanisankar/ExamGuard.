@@ -4,9 +4,10 @@ import http, { apiError, SSE_URL, cachedGet, invalidateCache } from "@/utils/api
 import { useDebouncedValue } from "@/hooks/use-debounce";
 import { RiskBadge, StatusPill, PaginationBar } from "@/components/bits";
 import { Button } from "@/components/ui/button";
-import { Radar, ShieldAlert, RefreshCw, Loader2 } from "lucide-react";
+import { Radar, ShieldAlert, RefreshCw, Loader2, Download, X } from "lucide-react";
 
 const REVIEW_STATES = ["new", "under_review", "resolved", "inconclusive"];
+const RISK_LEVELS = ["low", "medium", "high", "critical"];
 
 function resolveAlertSource(evidence = []) {
   if (evidence.some((e) => e.source === "simulation")) {
@@ -33,13 +34,20 @@ export default function AlertsConsole() {
   const [exams, setExams] = useState([]);
   const [examFilter, setExamFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [riskLevelFilter, setRiskLevelFilter] = useState("");
+  const [sourceFilter, setSourceFilter] = useState("");
   const [selected, setSelected] = useState(null);
+  const [selectedIds, setSelectedIds] = useState([]);
   const [reviewing, setReviewing] = useState(false);
+  const [bulkReviewing, setBulkReviewing] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   const load = useCallback((force = false) => {
     const params = new URLSearchParams({ page: String(page), limit: "25" });
     if (examFilter) params.set("examId", examFilter);
     if (statusFilter) params.set("status", statusFilter);
+    if (riskLevelFilter) params.set("riskLevel", riskLevelFilter);
+    if (sourceFilter) params.set("source", sourceFilter);
     if (debouncedSearch) params.set("search", debouncedSearch);
     const url = `/security/alerts?${params.toString()}`;
     cachedGet(url, { ttlMs: 8000, force })
@@ -48,7 +56,7 @@ export default function AlertsConsole() {
         if (data.pagination) setPagination(data.pagination);
       })
       .catch((e) => toast.error(apiError(e)));
-  }, [examFilter, statusFilter, debouncedSearch, page]);
+  }, [examFilter, statusFilter, riskLevelFilter, sourceFilter, debouncedSearch, page]);
 
   useEffect(() => {
     cachedGet("/exams", { ttlMs: 20000 }).then(({ data }) => setExams(data.exams)).catch(() => {});
@@ -56,7 +64,6 @@ export default function AlertsConsole() {
 
   useEffect(() => { load(true); }, [load]);
 
-  // Real-time SSE stream via direct SSE_URL with reconnect backoff
   useEffect(() => {
     let es = null;
     let closed = false;
@@ -106,14 +113,62 @@ export default function AlertsConsole() {
     }
   };
 
+  const toggleSelect = (id) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const bulkReview = async (status) => {
+    if (bulkReviewing || selectedIds.length === 0) return;
+    setBulkReviewing(true);
+    try {
+      const { data } = await http.post("/security/alerts/bulk-review", { alertIds: selectedIds, status });
+      toast.success(`Updated ${data.updated} alert(s) to ${status.replace("_", " ")}`);
+      invalidateCache("/security/alerts");
+      invalidateCache("/exams");
+      setSelectedIds([]);
+      setSelected(null);
+      load(true);
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setBulkReviewing(false);
+    }
+  };
+
+  const exportCsv = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const params = new URLSearchParams();
+      if (examFilter) params.set("examId", examFilter);
+      if (statusFilter) params.set("status", statusFilter);
+      if (riskLevelFilter) params.set("riskLevel", riskLevelFilter);
+      if (sourceFilter) params.set("source", sourceFilter);
+      if (debouncedSearch) params.set("search", debouncedSearch);
+      const res = await http.get(`/security/alerts/export?${params.toString()}`, { responseType: "blob" });
+      const url = URL.createObjectURL(new Blob([res.data], { type: "text/csv" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `alerts-export-${Date.now()}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success("Alerts exported to CSV");
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const hasActiveFilters = examFilter || statusFilter || riskLevelFilter || sourceFilter || search;
+
   return (
     <div className="mx-auto max-w-7xl py-2" data-testid="alerts-console">
       <div className="mb-8 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1
-            className="flex items-center gap-2.5 font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl"
-            data-testid="alerts-title"
-          >
+          <h1 className="flex items-center gap-2.5 font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl" data-testid="alerts-title">
             <Radar className="h-7 w-7 text-blue-600" /> Security alerts console
           </h1>
           <p className="mt-1.5 max-w-2xl text-sm text-slate-500">
@@ -122,17 +177,17 @@ export default function AlertsConsole() {
           </p>
         </div>
 
-        <Button
-          size="sm"
-          onClick={() => load(true)}
-          data-testid="alerts-refresh-button"
-          className="gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-blue-700"
-        >
-          <RefreshCw className="h-4 w-4" /> Refresh
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" onClick={() => load(true)} data-testid="alerts-refresh-button" className="gap-2">
+            <RefreshCw className="h-4 w-4" /> Refresh
+          </Button>
+          <Button size="sm" variant="outline" onClick={exportCsv} disabled={exporting || !alerts?.length} data-testid="alerts-export-button" className="gap-2">
+            <Download className="h-4 w-4" /> {exporting ? "Exporting…" : "Export CSV"}
+          </Button>
+        </div>
       </div>
 
-      <div className="mb-6 flex flex-wrap gap-3">
+      <div className="mb-6 flex flex-wrap items-center gap-3">
         <input
           type="search"
           placeholder="Search candidate name or email…"
@@ -143,49 +198,84 @@ export default function AlertsConsole() {
         />
         <select
           data-testid="alert-exam-filter"
-          className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-2xs transition-colors hover:border-slate-300 focus:border-blue-600 focus:outline-none"
+          className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700"
           value={examFilter}
           onChange={(e) => { setExamFilter(e.target.value); setPage(1); }}
         >
           <option value="">All examinations</option>
-          {exams.map((x) => (
-            <option key={x._id} value={x._id}>
-              {x.title}
-            </option>
-          ))}
+          {exams.map((x) => <option key={x._id} value={x._id}>{x.title}</option>)}
         </select>
 
         <select
           data-testid="alert-status-filter"
-          className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-2xs transition-colors hover:border-slate-300 focus:border-blue-600 focus:outline-none"
+          className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700"
           value={statusFilter}
           onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
         >
           <option value="">All statuses</option>
-          {REVIEW_STATES.map((s) => (
-            <option key={s} value={s}>
-              {s.replace("_", " ")}
-            </option>
-          ))}
+          {REVIEW_STATES.map((s) => <option key={s} value={s}>{s.replace("_", " ")}</option>)}
         </select>
+
+        <select
+          data-testid="alert-risk-filter"
+          className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700"
+          value={riskLevelFilter}
+          onChange={(e) => { setRiskLevelFilter(e.target.value); setPage(1); }}
+        >
+          <option value="">All risk levels</option>
+          {RISK_LEVELS.map((r) => <option key={r} value={r}>{r.charAt(0).toUpperCase() + r.slice(1)}</option>)}
+        </select>
+
+        <select
+          data-testid="alert-source-filter"
+          className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700"
+          value={sourceFilter}
+          onChange={(e) => { setSourceFilter(e.target.value); setPage(1); }}
+        >
+          <option value="">All sources</option>
+          <option value="browser">Browser signal</option>
+          <option value="agent">Companion Agent</option>
+        </select>
+
+        {hasActiveFilters && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => { setExamFilter(""); setStatusFilter(""); setRiskLevelFilter(""); setSourceFilter(""); setSearch(""); setPage(1); }}
+            data-testid="clear-filters-button"
+            className="gap-1.5"
+          >
+            <X className="h-3.5 w-3.5" /> Clear filters
+          </Button>
+        )}
       </div>
+
+      {selectedIds.length > 0 && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-2.5 text-xs" data-testid="bulk-review-bar">
+          <span className="font-semibold text-blue-900">{selectedIds.length} alert(s) selected</span>
+          <div className="flex flex-wrap gap-2">
+            {["under_review", "resolved", "inconclusive"].map((s) => (
+              <Button key={s} size="sm" variant="outline" disabled={bulkReviewing} onClick={() => bulkReview(s)} className="capitalize">
+                Mark {s.replace("_", " ")}
+              </Button>
+            ))}
+            <Button size="sm" variant="ghost" onClick={() => setSelectedIds([])}>Clear</Button>
+          </div>
+        </div>
+      )}
 
       {alerts === null ? (
         <div className="space-y-3" data-testid="alerts-loading">
           {[0, 1, 2].map((i) => <div key={i} className="h-28 animate-pulse rounded-xl border bg-white" />)}
         </div>
       ) : alerts.length === 0 ? (
-        <div
-          className="flex flex-col items-center justify-center gap-3 rounded-xl border border-slate-200 bg-white py-16 text-center shadow-2xs"
-          data-testid="no-alerts"
-        >
+        <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-slate-200 bg-white py-16 text-center shadow-2xs" data-testid="no-alerts">
           <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-slate-100 text-slate-500">
             <ShieldAlert className="h-6 w-6" />
           </div>
           <p className="font-display text-base font-bold text-slate-900">No alerts match this filter</p>
           <p className="max-w-md text-sm text-slate-500">
-            Alerts appear when the rule engine's thresholds are crossed. Use the demo simulator on an exam's Monitor
-            page to try the workflow.
+            Alerts appear automatically when browser monitoring, webcam face/audio checks, or Companion Agent rules cross risk thresholds.
           </p>
         </div>
       ) : (
@@ -197,12 +287,18 @@ export default function AlertsConsole() {
                 data-testid={`alert-card-${a._id}`}
                 onClick={() => setSelected(a)}
                 className={`w-full rounded-xl border bg-white p-5 text-left transition-all hover:border-slate-300 hover:shadow-sm ${
-                  selected?._id === a._id
-                    ? "border-blue-600 ring-2 ring-blue-600/15"
-                    : "border-slate-200"
+                  selected?._id === a._id ? "border-blue-600 ring-2 ring-blue-600/15" : "border-slate-200"
                 }`}
               >
                 <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="checkbox"
+                    aria-label={`Select alert ${a._id}`}
+                    checked={selectedIds.includes(a._id)}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => toggleSelect(a._id)}
+                    className="h-4 w-4 rounded border-slate-300"
+                  />
                   <RiskBadge level={a.riskLevel} score={a.riskScore} />
                   <StatusPill status={a.status} />
                   {(() => {
@@ -227,37 +323,23 @@ export default function AlertsConsole() {
 
           <div className="lg:col-span-2">
             {selected ? (
-              <div
-                className="rounded-xl border border-slate-200 bg-white p-6 shadow-2xs"
-                data-testid="alert-detail"
-              >
-                <h2
-                  className="font-display text-base font-bold text-slate-900"
-                  data-testid="alert-detail-title"
-                >
+              <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-2xs" data-testid="alert-detail">
+                <h2 className="font-display text-base font-bold text-slate-900" data-testid="alert-detail-title">
                   Why this alert fired
                 </h2>
                 <ul className="mt-3 space-y-2" data-testid="alert-reasons">
                   {selected.reasons?.map((r, i) => (
-                    <li
-                      key={i}
-                      className="flex items-start gap-2 rounded-lg bg-slate-100/80 p-3 text-xs font-medium text-slate-700"
-                    >
+                    <li key={i} className="flex items-start gap-2 rounded-lg bg-slate-100/80 p-3 text-xs font-medium text-slate-700">
                       <span className="font-bold text-blue-600">+</span>
                       <span>{r}</span>
                     </li>
                   ))}
                 </ul>
 
-                <h3 className="mt-6 text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Evidence
-                </h3>
+                <h3 className="mt-6 text-xs font-bold uppercase tracking-wider text-slate-400">Evidence</h3>
                 <div className="mt-2 space-y-1.5" data-testid="alert-evidence">
                   {selected.evidence?.map((e, i) => (
-                    <div
-                      key={i}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-700"
-                    >
+                    <div key={i} className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-700">
                       <span className="font-medium">
                         {String(e.eventType || e.type || "event").replace(/_/g, " ")}
                         {e.meta?.processName ? ` — ${e.meta.processName}` : ""}
@@ -274,16 +356,10 @@ export default function AlertsConsole() {
 
                 {selected.review?.notes?.length > 0 && (
                   <>
-                    <h3 className="mt-6 text-xs font-bold uppercase tracking-wider text-slate-400">
-                      Reviewer notes
-                    </h3>
+                    <h3 className="mt-6 text-xs font-bold uppercase tracking-wider text-slate-400">Reviewer notes</h3>
                     <div className="mt-2 space-y-1.5">
                       {selected.review.notes.map((n, i) => (
-                        <p
-                          key={i}
-                          className="rounded-lg bg-slate-100/80 p-2.5 text-xs text-slate-700"
-                          data-testid="alert-note"
-                        >
+                        <p key={i} className="rounded-lg bg-slate-100/80 p-2.5 text-xs text-slate-700" data-testid="alert-note">
                           {n.text} — <span className="font-medium text-slate-900">{n.by}</span>
                         </p>
                       ))}
@@ -291,9 +367,7 @@ export default function AlertsConsole() {
                   </>
                 )}
 
-                <h3 className="mt-6 text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Review decision
-                </h3>
+                <h3 className="mt-6 text-xs font-bold uppercase tracking-wider text-slate-400">Review decision</h3>
                 <div className="mt-2.5 grid grid-cols-2 gap-2" data-testid="review-actions">
                   {REVIEW_STATES.filter((s) => s !== "new").map((s) => (
                     <Button
@@ -312,10 +386,7 @@ export default function AlertsConsole() {
                 </div>
               </div>
             ) : (
-              <div
-                className="flex h-full min-h-[260px] items-center justify-center rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500"
-                data-testid="alert-detail-placeholder"
-              >
+              <div className="flex h-full min-h-[260px] items-center justify-center rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500" data-testid="alert-detail-placeholder">
                 Select an alert to see its explainable reasons, evidence and review actions.
               </div>
             )}

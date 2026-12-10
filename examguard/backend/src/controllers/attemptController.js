@@ -3,8 +3,11 @@ const Exam = require('../models/Exam');
 const Question = require('../models/Question');
 const Registration = require('../models/Registration');
 const Submission = require('../models/Submission');
+const MediaCapture = require('../models/MediaCapture');
+const mediaStorage = require('../services/mediaStorage');
 const evaluator = require('../services/evaluator');
 const securityEngine = require('../services/securityEngine');
+const securityBus = require('../services/securityBus');
 const { finalizeSessionSubmissions } = require('../services/sessionSweeper');
 const cache = require('../utils/cache');
 const { signAgentToken } = require('../middleware/auth');
@@ -14,7 +17,7 @@ const SUBMIT_GRACE_SECONDS = 60;
 const AGENT_STALE_MS = 35000;
 
 async function resolveAgentState(exam, session, now = new Date()) {
-  const agentRequired = exam?.monitoring?.agentRequired !== false;
+  const agentRequired = Boolean(exam?.monitoring?.agentRequired);
   let status = session.agentStatus || 'not_connected';
   if (status === 'active') {
     const lastMs = session.agentLastSeenAt ? new Date(session.agentLastSeenAt).getTime() : 0;
@@ -328,6 +331,132 @@ exports.nextSection = asyncHandler(async (req, res) => {
   res.json({ currentSection: next, sectionEndsAt, serverNow: now });
 });
 
+exports.presignMedia = asyncHandler(async (req, res) => {
+  const session = await loadOwnSession(req);
+  if (session.status !== 'active') throw new HttpError(409, 'This exam session is no longer active');
+  if (!mediaStorage.isS3Enabled()) return res.json({ mode: 'mongodb' });
+
+  const { kind, mimeType } = req.body || {};
+  if (!['snapshot', 'video', 'audio'].includes(kind)) throw new HttpError(400, 'Invalid media capture kind');
+  const ext = kind === 'snapshot' ? 'jpg' : 'webm';
+  const key = `examguard-media/${session.examId}/${session._id}/${Date.now()}-${kind}.${ext}`;
+  const signed = mediaStorage.createPresignedPutUrl({ key, contentType: String(mimeType || 'application/octet-stream') });
+  res.json({ mode: 's3', ...signed });
+});
+
+exports.saveMedia = asyncHandler(async (req, res) => {
+  const session = await loadOwnSession(req);
+  if (session.status !== 'active') throw new HttpError(409, 'This exam session is no longer active');
+  const { kind, mimeType, trigger, dataUrl, objectUrl, objectKey, storageProvider, capturedAt } = req.body || {};
+  if (!['snapshot', 'video', 'audio'].includes(kind)) throw new HttpError(400, 'Invalid media capture kind');
+
+  const provider = storageProvider === 's3' && objectUrl ? 's3' : 'mongodb';
+  const raw = String(dataUrl || '');
+  const urlStr = String(objectUrl || '');
+  const keyStr = String(objectKey || mediaStorage.extractS3Key(urlStr) || '').slice(0, 500);
+  if (provider === 'mongodb' && (!raw.startsWith('data:') || raw.length > 750000)) {
+    throw new HttpError(400, 'Media payload must be a valid data URL under 750KB');
+  }
+  if (provider === 's3' && !/^https?:\/\//.test(urlStr)) {
+    throw new HttpError(400, 'Valid S3 objectUrl is required for s3 storage');
+  }
+  const exam = await Exam.findById(session.examId).select('_id companyId').lean();
+  if (!exam) throw new HttpError(404, 'Examination not found');
+
+  const count = await MediaCapture.countDocuments({ sessionId: session._id });
+  if (count >= 40) {
+    const oldest = await MediaCapture.findOne({ sessionId: session._id }).sort({ capturedAt: 1 }).select('_id').lean();
+    if (oldest) await MediaCapture.deleteOne({ _id: oldest._id });
+  }
+
+  const retentionDays = parseInt(process.env.MEDIA_RETENTION_DAYS || '90', 10);
+  const captureDate = capturedAt ? new Date(capturedAt) : new Date();
+  const expiresAt = Number.isFinite(retentionDays) && retentionDays > 0
+    ? new Date(captureDate.getTime() + retentionDays * 86400000)
+    : null;
+
+  const doc = await MediaCapture.create({
+    examId: exam._id,
+    companyId: exam.companyId,
+    sessionId: session._id,
+    candidateId: req.user._id,
+    kind,
+    mimeType: String(mimeType || (kind === 'snapshot' ? 'image/jpeg' : 'video/webm')).slice(0, 80),
+    trigger: String(trigger || 'periodic').slice(0, 60),
+    storageProvider: provider,
+    dataUrl: provider === 'mongodb' ? raw : '',
+    objectKey: provider === 's3' ? keyStr : '',
+    objectUrl: provider === 's3' ? urlStr.slice(0, 1000) : '',
+    capturedAt: captureDate,
+    expiresAt,
+  });
+
+  res.status(201).json({ ok: true, id: doc._id, kind: doc.kind, storageProvider: provider, capturedAt: doc.capturedAt });
+});
+
+exports.runCode = asyncHandler(async (req, res) => {
+  const session = await loadOwnSession(req);
+  const now = new Date();
+  if (session.status !== 'active' || session.endsAt < now) throw new HttpError(409, 'This exam session is no longer active');
+
+  const { questionId, code, language, customInput } = req.body || {};
+  const q = await Question.findOne({ _id: questionId, examId: session.examId }).select('type problem').lean();
+  if (!q || q.type !== 'coding') throw new HttpError(404, 'Coding question not found in this examination');
+
+  const lang = evaluator.SUPPORTED_LANGUAGES.includes(language) ? language : (q.problem?.languages?.[0] || 'javascript');
+  const isCustomRun = typeof customInput === 'string';
+  const testCases = isCustomRun
+    ? [{ input: customInput.slice(0, evaluator.MAX_STDIN_BYTES), output: '' }]
+    : (q.problem?.examples || []).map((ex) => ({
+        input: String(ex.input ?? ''),
+        output: String(ex.output ?? ''),
+      }));
+  if (testCases.length === 0) throw new HttpError(400, 'No example test cases configured for this question');
+
+  const out = await evaluator.runCode({
+    language: lang,
+    code: String(code || ''),
+    testCases,
+    timeLimitSeconds: q.problem?.timeLimitSeconds || 5,
+  });
+
+  res.json({
+    ok: !out.sandboxUnavailable && !out.error,
+    customRun: isCustomRun,
+    passed: out.passed,
+    total: out.total,
+    results: (out.results || []).map((r, i) => ({
+      ...r,
+      input: testCases[i]?.input ?? '',
+    })),
+    error: out.error || null,
+    sandboxUnavailable: Boolean(out.sandboxUnavailable),
+  });
+});
+
+exports.stream = asyncHandler(async (req, res) => {
+  const session = await loadOwnSession(req);
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, sessionId: String(session._id), ts: Date.now() })}\n\n`);
+
+  const unsub = securityBus.subscribeSession(session._id, (payload) => {
+    res.write(`event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`);
+  });
+
+  const keepAlive = setInterval(() => {
+    res.write(`event: heartbeat\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`);
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    unsub();
+  });
+});
+
 exports.submit = asyncHandler(async (req, res) => {
   const session = await loadOwnSession(req);
   const now = new Date();
@@ -376,6 +505,10 @@ exports.myRegistrations = asyncHandler(async (req, res) => {
         startAt: reg.examId.startAt, endAt: reg.examId.endAt, status: reg.examId.status,
         durationMinutes: reg.examId.durationMinutes, resultVisibility: reg.examId.resultVisibility,
         resultsReleased: reg.examId.resultsReleased,
+        monitoring: {
+          fullscreenRequired: Boolean(reg.examId.monitoring?.fullscreenRequired),
+          agentRequired: Boolean(reg.examId.monitoring?.agentRequired),
+        },
       },
       session: s ? { id: s._id, status: s.status, endsAt: s.endsAt, startedAt: s.startedAt } : null,
     };

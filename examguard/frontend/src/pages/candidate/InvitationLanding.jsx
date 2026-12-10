@@ -2,10 +2,11 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import http, { apiError } from "@/utils/api";
+import { formatBytes, resolveInstallerHref, useAgentInstallerInfo } from "@/utils/agentInstaller";
 import { useAuth } from "@/context/AuthContext";
 import { StatusPill } from "@/components/bits";
 import { Button } from "@/components/ui/button";
-import { ShieldCheck, Loader2, CalendarClock, Timer, FileText } from "lucide-react";
+import { ShieldCheck, Loader2, CalendarClock, Timer, FileText, Download, MonitorCheck } from "lucide-react";
 
 const fmt = (d) => new Date(d).toLocaleString();
 
@@ -17,6 +18,8 @@ export default function InvitationLanding() {
   const [error, setError] = useState("");
   const [form, setForm] = useState({ name: "", password: "" });
   const [busy, setBusy] = useState(false);
+  const agentRequired = Boolean(data?.exam?.monitoring?.agentRequired);
+  const { preferred: agentArtifact } = useAgentInstallerInfo(agentRequired);
 
   useEffect(() => {
     http.get(`/invitations/lookup/${token}`).then(({ data }) => setData(data)).catch((e) => setError(apiError(e, "This invitation link is invalid")));
@@ -96,6 +99,31 @@ export default function InvitationLanding() {
           <p className="flex items-center gap-2"><FileText className="h-4 w-4" /> {exam.negativeMarking?.enabled ? `Negative marking: -${exam.negativeMarking.defaultNegative} per wrong MCQ` : "No negative marking"}</p>
         </div>
         {exam.instructions && <p className="mt-4 whitespace-pre-wrap rounded-xl border p-4 text-sm text-muted-foreground" data-testid="invitation-instructions">{exam.instructions}</p>}
+        {agentRequired && (
+          <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-950" data-testid="invitation-agent-notice">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <p className="font-semibold flex items-center gap-1.5">
+                  <MonitorCheck className="h-4 w-4 text-amber-700" /> Desktop Companion Agent Required
+                </p>
+                <p className="text-amber-900/90">
+                  This exam uses ExamGuard&apos;s OS monitor to verify no remote desktop tools (TightVNC, Parsec, AnyDesk, TeamViewer) are active. Download and run it once before starting.
+                </p>
+              </div>
+              {agentArtifact?.available && (
+                <a
+                  href={resolveInstallerHref(agentArtifact.downloadUrl)}
+                  download
+                  data-testid="invitation-agent-download"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-800"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download ({agentArtifact.label}{agentArtifact.sizeBytes ? ` · ${formatBytes(agentArtifact.sizeBytes)}` : ""})
+                </a>
+              )}
+            </div>
+          </div>
+        )}
         <p className="mt-3 text-xs text-muted-foreground" data-testid="invitation-privacy-note">
           Invited email: {invitation.maskedEmail}. Activity inside the exam (tab switches, focus loss) may be recorded as contextual security signals for the company's review.
         </p>

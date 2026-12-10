@@ -1,5 +1,8 @@
 process.env.JWT_SECRET = process.env.JWT_SECRET || '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const request = require('supertest');
 const { createApp } = require('../server');
 const User = require('../src/models/User');
@@ -123,5 +126,40 @@ describe('Desktop Companion Agent Authentication & Remote Desktop Telemetry', ()
     expect(statusRes.status).toBe(200);
     expect(statusRes.body.agentRequired).toBe(true);
     expect(statusRes.body.agentStatus).toBe('stale');
+  });
+
+  test('serves installer-info and streams built binary on /api/agent/download/:platform', async () => {
+    const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-agent-dist-'));
+    const prevDist = process.env.AGENT_DIST_DIR;
+    process.env.AGENT_DIST_DIR = tmpDist;
+
+    try {
+      const emptyInfo = await request(app).get('/api/agent/installer-info');
+      expect(emptyInfo.status).toBe(200);
+      expect(emptyInfo.body.platforms.win.available).toBe(false);
+
+      const missingDl = await request(app).get('/api/agent/download/win');
+      expect(missingDl.status).toBe(404);
+
+      const badPlatform = await request(app).get('/api/agent/download/android');
+      expect(badPlatform.status).toBe(400);
+
+      fs.writeFileSync(path.join(tmpDist, 'examguard-agent.exe'), Buffer.from('MZ-dummy-binary'));
+
+      const populatedInfo = await request(app).get('/api/agent/installer-info');
+      expect(populatedInfo.status).toBe(200);
+      expect(populatedInfo.body.anyAvailable).toBe(true);
+      expect(populatedInfo.body.platforms.win.available).toBe(true);
+      expect(populatedInfo.body.platforms.win.filename).toBe('examguard-agent.exe');
+      expect(populatedInfo.body.platforms.win.downloadUrl).toBe('/api/agent/download/win');
+
+      const dlRes = await request(app).get('/api/agent/download/win');
+      expect(dlRes.status).toBe(200);
+      expect(dlRes.headers['content-disposition']).toContain('examguard-agent.exe');
+    } finally {
+      if (prevDist === undefined) delete process.env.AGENT_DIST_DIR;
+      else process.env.AGENT_DIST_DIR = prevDist;
+      fs.rmSync(tmpDist, { recursive: true, force: true });
+    }
   });
 });

@@ -44,6 +44,10 @@ jest.mock("react-router-dom", () => {
 describe("ExamGuard Frontend Component & Auth Tests", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    http.get.mockResolvedValue({ data: {} });
+    http.post.mockResolvedValue({ data: {} });
+    http.put.mockResolvedValue({ data: {} });
+    http.delete.mockResolvedValue({ data: {} });
     useAuth.mockReturnValue({
       user: { id: "u1", email: "hr@acme.com", role: "hr" },
       company: { id: "c1", name: "Acme", status: "verified" },
@@ -278,34 +282,108 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
     expect(screen.getByTestId("media-monitor-declined")).toBeInTheDocument();
   });
 
-  test("ExamRunner blocks with Desktop Companion Agent gate until agent connects", async () => {
+  test("ExamRunner blocks with Desktop Companion Agent gate when agentRequired=true and allows direct submission when agentRequired=false", async () => {
     useAuth.mockReturnValue({
       user: { id: "c1", email: "cand@test.com", role: "candidate" },
       company: null,
       setUser: jest.fn(),
       setCompany: jest.fn(),
     });
-    http.post.mockResolvedValue({
-      data: {
-        session: {
-          id: "sess-a1",
-          startedAt: new Date().toISOString(),
-          endsAt: new Date(Date.now() + 1800000).toISOString(),
-          status: "active",
-          agentStatus: "not_connected",
-        },
-        agentPairingToken: "agent-jwt-demo-token",
-        serverNow: new Date().toISOString(),
-        exam: {
-          id: "ex1",
-          title: "Proctored Assessment",
-          durationMinutes: 30,
-          sections: [],
-          monitoring: { fullscreenRequired: false, agentRequired: true },
-        },
-        questions: [{ id: "q1", type: "mcq", text: "Test question?", marks: 5, options: ["A", "B"], order: 0 }],
-        answers: {},
-      },
+    http.get.mockImplementation((url) => {
+      if (url === "/agent/installer-info") {
+        return Promise.resolve({
+          data: {
+            anyAvailable: true,
+            platforms: {
+              win: { platform: "win", label: "Windows (64-bit)", available: true, filename: "examguard-agent.exe", sizeBytes: 42000000, downloadUrl: "/api/agent/download/win" },
+            },
+          },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+    http.post.mockImplementation((url) => {
+      if (url.includes("/start")) {
+        return Promise.resolve({
+          data: {
+            session: {
+              id: "sess-a1",
+              startedAt: new Date().toISOString(),
+              endsAt: new Date(Date.now() + 1800000).toISOString(),
+              status: "active",
+              agentStatus: "not_connected",
+            },
+            agentPairingToken: "agent-jwt-demo-token",
+            serverNow: new Date().toISOString(),
+            exam: {
+              id: "ex1",
+              title: "Proctored Assessment",
+              durationMinutes: 30,
+              sections: [],
+              monitoring: { fullscreenRequired: false, agentRequired: true },
+            },
+            questions: [{ id: "q1", type: "mcq", text: "Test question?", marks: 5, options: ["A", "B"], order: 0 }],
+            answers: {},
+          },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <ExamRunner />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByTestId("agent-gate-overlay")).toBeInTheDocument();
+    expect(await screen.findByTestId("agent-download-button")).toHaveAttribute("href", expect.stringContaining("/api/agent/download/win"));
+    expect(screen.getByTestId("agent-deeplink-button")).toHaveAttribute("href", expect.stringContaining("examguard://pair?token="));
+    expect(screen.getByTestId("agent-auto-connect-button")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-token-preview")).toHaveTextContent("agent-jwt-demo-token");
+    unmount();
+
+    http.get.mockImplementation((url) => {
+      if (url === "/agent/installer-info") {
+        return Promise.resolve({
+          data: {
+            anyAvailable: true,
+            platforms: {
+              win: { platform: "win", label: "Windows (64-bit)", available: true, filename: "examguard-agent.exe", sizeBytes: 42000000, downloadUrl: "/api/agent/download/win" },
+            },
+          },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+    http.post.mockImplementation((url) => {
+      if (url.includes("/start")) {
+        return Promise.resolve({
+          data: {
+            session: {
+              id: "sess-a2",
+              startedAt: new Date().toISOString(),
+              endsAt: new Date(Date.now() + 1800000).toISOString(),
+              status: "active",
+              agentStatus: "not_connected",
+            },
+            serverNow: new Date().toISOString(),
+            exam: {
+              id: "ex1",
+              title: "Open Browser Assessment",
+              durationMinutes: 30,
+              sections: [],
+              monitoring: { fullscreenRequired: false, agentRequired: false },
+            },
+            questions: [{ id: "q1", type: "mcq", text: "What is 2+2?", marks: 5, options: ["3", "4"], order: 0 }],
+            answers: {},
+          },
+        });
+      }
+      if (url.includes("/submit")) {
+        return Promise.resolve({ data: { message: "Submitted", summary: { autoScore: 5, pendingReview: 0, questions: 1 } } });
+      }
+      return Promise.resolve({ data: {} });
     });
 
     render(
@@ -314,8 +392,137 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
       </MemoryRouter>
     );
 
-    expect(await screen.findByTestId("agent-gate-overlay")).toBeInTheDocument();
-    expect(screen.getByTestId("agent-auto-connect-button")).toBeInTheDocument();
-    expect(screen.getByTestId("agent-token-preview")).toHaveTextContent("agent-jwt-demo-token");
+    expect(await screen.findByTestId("runner-question-text")).toHaveTextContent("What is 2+2?");
+    expect(screen.queryByTestId("agent-gate-overlay")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("submit-exam-button"));
+    expect(await screen.findByTestId("submit-confirm-button")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("submit-confirm-button"));
+    await waitFor(() => {
+      expect(http.post).toHaveBeenCalledWith(
+        "/attempts/session/sess-a2/submit",
+        {},
+        expect.objectContaining({ headers: expect.any(Object) })
+      );
+    });
+  });
+
+  test("ExamRunner coding question supports starter template, Run Code, and Custom stdin scratch run", async () => {
+    useAuth.mockReturnValue({
+      user: { id: "c1", email: "cand@test.com", role: "candidate" },
+      company: null,
+      setUser: jest.fn(),
+      setCompany: jest.fn(),
+    });
+    http.get.mockImplementation((url) => {
+      if (url === "/agent/installer-info") {
+        return Promise.resolve({
+          data: {
+            anyAvailable: true,
+            platforms: {
+              win: { platform: "win", label: "Windows (64-bit)", available: true, filename: "examguard-agent.exe", sizeBytes: 42000000, downloadUrl: "/api/agent/download/win" },
+            },
+          },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+    http.post.mockImplementation((url) => {
+      if (url.includes("/start")) {
+        return Promise.resolve({
+          data: {
+            session: { id: "sess-code-1", startedAt: new Date().toISOString(), endsAt: new Date(Date.now() + 1800000).toISOString(), status: "active" },
+            serverNow: new Date().toISOString(),
+            exam: { id: "ex1", title: "Coding Test", durationMinutes: 30, sections: [], monitoring: { fullscreenRequired: false, agentRequired: false } },
+            questions: [
+              {
+                id: "qc1",
+                type: "coding",
+                text: "Sum two numbers",
+                marks: 10,
+                order: 0,
+                problem: { statement: "Add two numbers", examples: [{ input: "2 3", output: "5" }], languages: ["javascript", "python"], timeLimitSeconds: 5 },
+              },
+            ],
+            answers: {},
+          },
+        });
+      }
+      if (url.includes("/run-code")) {
+        return Promise.resolve({
+          data: { ok: true, passed: 1, total: 1, results: [{ index: 1, input: "2 3", expected: "5", actual: "5", passed: true, timedOut: false, stderr: "" }] },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    render(
+      <MemoryRouter>
+        <ExamRunner />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByTestId("run-code-button")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("load-template-button"));
+    fireEvent.click(screen.getByTestId("run-code-button"));
+    expect(await screen.findByTestId("code-run-results")).toBeInTheDocument();
+    expect(screen.getByTestId("code-run-results")).toHaveTextContent("Passed 1 / 1");
+    expect(screen.getByTestId("code-run-results")).toHaveTextContent("PASS");
+
+    await waitFor(() => expect(screen.getByTestId("run-code-button")).not.toBeDisabled());
+    fireEvent.click(screen.getByTestId("toggle-custom-stdin-button"));
+    expect(screen.getByTestId("custom-stdin-panel")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("custom-stdin-textarea"), { target: { value: "10 20" } });
+    fireEvent.click(screen.getByTestId("run-custom-stdin-button"));
+    await waitFor(() => {
+      expect(http.post).toHaveBeenCalledWith(
+        "/attempts/session/sess-code-1/run-code",
+        expect.objectContaining({ customInput: "10 20" }),
+        expect.any(Object)
+      );
+    });
+  });
+
+  test("ExamMonitor active session modal exposes live proctor warning and termination controls", async () => {
+    http.get.mockImplementation((url) => {
+      if (url.startsWith("/exams/")) {
+        return Promise.resolve({
+          data: { exam: { _id: "ex1", title: "Live Exam", monitoring: { thresholds: {}, weights: {}, prohibitedList: [] } } },
+        });
+      }
+      if (url.includes("/events")) return Promise.resolve({ data: { events: [] } });
+      if (url.includes("/media")) return Promise.resolve({ data: { media: [] } });
+      return Promise.resolve({
+        data: {
+          sessions: [
+            {
+              id: "sess-live-1",
+              candidate: { name: "Bob", email: "bob@test.com" },
+              status: "active",
+              startedAt: new Date().toISOString(),
+              endsAt: new Date(Date.now() + 600000).toISOString(),
+              riskScore: 60,
+              peakRiskScore: 60,
+              alertsCount: 2,
+            },
+          ],
+          pagination: { page: 1, limit: 25, total: 1, totalPages: 1 },
+        },
+      });
+    });
+
+    render(
+      <MemoryRouter>
+        <ExamMonitor />
+      </MemoryRouter>
+    );
+
+    const row = await screen.findByTestId("session-row-sess-live-1");
+    fireEvent.click(row);
+    expect(await screen.findByTestId("proctor-intervention-box")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("proctor-warn-input"), { target: { value: "Keep your face centered" } });
+    fireEvent.click(screen.getByTestId("proctor-warn-button"));
+    await waitFor(() => {
+      expect(http.post).toHaveBeenCalledWith("/security/sessions/sess-live-1/warn", { message: "Keep your face centered" });
+    });
   });
 });

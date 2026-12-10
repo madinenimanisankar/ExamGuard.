@@ -3,6 +3,11 @@ const Exam = require('../models/Exam');
 const User = require('../models/User');
 const SecurityEvent = require('../models/SecurityEvent');
 const SecurityAlert = require('../models/SecurityAlert');
+const MediaCapture = require('../models/MediaCapture');
+const Question = require('../models/Question');
+const Submission = require('../models/Submission');
+const mediaStorage = require('../services/mediaStorage');
+const { finalizeSessionSubmissions } = require('../services/sessionSweeper');
 const engine = require('../services/securityEngine');
 const securityBus = require('../services/securityBus');
 const eventQueue = require('../services/eventQueue');
@@ -126,38 +131,14 @@ exports.postBatch = asyncHandler(async (req, res) => {
   res.status(202).json({ ok: true, accepted: accepted.length, queued: accepted.length > 0 });
 });
 
-// HR demo simulator: injects a clearly-labeled SIMULATED device-level event immediately.
-exports.simulate = asyncHandler(async (req, res) => {
-  const exam = req.exam;
-  if (!exam.monitoring?.simulatorEnabled) throw new HttpError(403, 'Simulation mode is disabled for this examination');
-  const { type, sessionId } = req.body || {};
-  if (!engine.SIMULATION_TYPES.includes(type)) throw new HttpError(400, 'Simulatable event types: prohibited_app, remote_desktop, screen_share');
-  let session;
-  if (sessionId) {
-    session = await ExamSession.findById(sessionId).select('_id examId candidateId status riskScore peakRiskScore alertsCount').lean();
-    if (!session || String(session.examId) !== String(exam._id)) throw new HttpError(404, 'Exam session not found for this examination');
-  } else {
-    session = await ExamSession.findOne({ examId: exam._id, status: 'active' }).sort({ startedAt: -1 }).select('_id examId candidateId status riskScore peakRiskScore alertsCount').lean();
-    if (!session) throw new HttpError(404, 'No active exam session — a candidate must be taking the exam first');
-  }
-  const result = await engine.processSecurityEvent({
-    exam, session, type, source: 'simulation',
-    meta: { processName: String(req.body?.processName || 'demo-process'), simulated: true },
-    occurredAt: new Date(),
-  });
-  logAuditAsync(req, 'security.simulate', { targetType: 'session', targetId: session._id, meta: { type } });
-  res.json({
-    message: 'SIMULATED event recorded (demo data, not a real device observation)',
-    riskScore: result.riskScore,
-    level: result.level,
-    alert: result.alert,
-  });
-});
+// Device simulation endpoint retired; monitoring relies on genuine browser, media, and agent signals.
 
 exports.alerts = asyncHandler(async (req, res) => {
   const filter = { companyId: req.user.companyId };
   if (req.query.examId) filter.examId = req.query.examId;
   if (req.query.status) filter.status = req.query.status;
+  if (req.query.riskLevel) filter.riskLevel = req.query.riskLevel;
+  if (req.query.source) filter['evidence.source'] = req.query.source;
   if (req.query.search) {
     const q = String(req.query.search).trim().slice(0, 80);
     if (q) {
@@ -175,6 +156,72 @@ exports.alerts = asyncHandler(async (req, res) => {
     SecurityAlert.countDocuments(filter),
   ]);
   res.json({ alerts, pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) } });
+});
+
+exports.bulkReview = asyncHandler(async (req, res) => {
+  const { alertIds, status } = req.body || {};
+  if (!Array.isArray(alertIds) || !alertIds.length) throw new HttpError(400, 'alertIds array required');
+  if (!['under_review', 'resolved', 'inconclusive'].includes(status)) throw new HttpError(400, 'Invalid review status');
+
+  const alerts = await SecurityAlert.find({ _id: { $in: alertIds.slice(0, 100) }, companyId: req.user.companyId });
+  if (!alerts.length) throw new HttpError(404, 'No matching alerts found');
+
+  for (const alert of alerts) {
+    alert.status = status;
+    alert.review.reviewedBy = req.user._id;
+    alert.review.reviewedAt = new Date();
+    if (status === 'under_review') alert.review.decision = 'Bulk review started';
+    await alert.save();
+    securityBus.publish(req.user.companyId, { type: 'alert_reviewed', examId: String(alert.examId), alertId: String(alert._id), status });
+  }
+  logAuditAsync(req, 'alert.bulk_review', { targetType: 'alert', targetId: alertIds[0], meta: { status, count: alerts.length } });
+  res.json({ updated: alerts.length });
+});
+
+exports.exportAlerts = asyncHandler(async (req, res) => {
+  const filter = { companyId: req.user.companyId };
+  if (req.query.examId) filter.examId = req.query.examId;
+  if (req.query.status) filter.status = req.query.status;
+  if (req.query.riskLevel) filter.riskLevel = req.query.riskLevel;
+  if (req.query.source) filter['evidence.source'] = req.query.source;
+  if (req.query.search) {
+    const q = String(req.query.search).trim().slice(0, 80);
+    if (q) {
+      const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const matchedUsers = await User.find({ $or: [{ email: rx }, { name: rx }] }).select('_id').limit(100).lean();
+      filter.candidateId = { $in: matchedUsers.map((u) => u._id) };
+    }
+  }
+
+  const alerts = await SecurityAlert.find(filter)
+    .sort({ createdAt: -1 })
+    .limit(5000)
+    .populate('candidateId', 'name email')
+    .populate('examId', 'title')
+    .lean();
+
+  const headers = ['Alert ID', 'Exam', 'Candidate', 'Email', 'Risk Level', 'Risk Score', 'Category', 'Status', 'Source', 'Reasons', 'Created At'];
+  const rows = alerts.map((a) => {
+    const source = a.evidence?.some((e) => e.source === 'agent') ? 'agent' : a.evidence?.some((e) => e.source === 'simulation') ? 'simulation' : 'browser';
+    return [
+      a._id,
+      a.examId?.title || '',
+      a.candidateId?.name || '',
+      a.candidateId?.email || '',
+      a.riskLevel,
+      a.riskScore,
+      a.category || 'mixed',
+      a.status,
+      source,
+      (a.reasons || []).join('; '),
+      new Date(a.createdAt).toISOString(),
+    ];
+  });
+
+  const csv = [headers.join(','), ...rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','))].join('\n');
+  res.setHeader('Content-Type', 'text/csv');
+  res.setHeader('Content-Disposition', `attachment; filename="alerts-export-${Date.now()}.csv"`);
+  res.send(csv);
 });
 
 exports.alertDetail = asyncHandler(async (req, res) => {
@@ -260,6 +307,86 @@ exports.sessionEvents = asyncHandler(async (req, res) => {
     .select('_id type source occurredAt meta')
     .lean();
   res.json({ events });
+});
+
+exports.sessionMedia = asyncHandler(async (req, res) => {
+  const session = await ExamSession.findById(req.params.sessionId).select('_id examId').lean();
+  if (!session) throw new HttpError(404, 'Session not found');
+  const exam = await Exam.findOne({ _id: session.examId, companyId: req.user.companyId }).select('_id').lean();
+  if (!exam) throw new HttpError(404, 'Session not found');
+  const media = await MediaCapture.find({ sessionId: session._id })
+    .sort({ capturedAt: -1 })
+    .limit(40)
+    .select('_id kind mimeType trigger storageProvider dataUrl objectKey objectUrl capturedAt')
+    .lean();
+  res.json({
+    media: media.map((m) => {
+      const signedSrc = m.storageProvider === 's3'
+        ? (mediaStorage.createPresignedGetUrl({ keyOrUrl: m.objectKey || m.objectUrl, expiresSec: 900 }) || m.objectUrl)
+        : m.dataUrl;
+      return { ...m, src: signedSrc };
+    }),
+  });
+});
+
+exports.warnSession = asyncHandler(async (req, res) => {
+  const session = await ExamSession.findById(req.params.sessionId).select('_id examId status').lean();
+  if (!session) throw new HttpError(404, 'Session not found');
+  const exam = await Exam.findOne({ _id: session.examId, companyId: req.user.companyId }).select('_id companyId title').lean();
+  if (!exam) throw new HttpError(404, 'Session not found');
+  if (session.status !== 'active') throw new HttpError(409, 'Only active exam sessions can receive live warnings');
+
+  const message = String(req.body?.message || '').trim().slice(0, 300);
+  if (message.length < 3) throw new HttpError(400, 'Warning message must be at least 3 characters');
+
+  const issuedAt = new Date().toISOString();
+  securityBus.publishSession(session._id, {
+    type: 'proctor_warning',
+    message,
+    issuedBy: req.user.name || req.user.email,
+    issuedAt,
+  });
+  logAuditAsync(req, 'security.session_warn', { targetType: 'session', targetId: session._id, meta: { examId: exam._id, message } });
+  res.json({ ok: true, issuedAt, message });
+});
+
+exports.terminateSession = asyncHandler(async (req, res) => {
+  const session = await ExamSession.findById(req.params.sessionId);
+  if (!session) throw new HttpError(404, 'Session not found');
+  const exam = await Exam.findOne({ _id: session.examId, companyId: req.user.companyId }).lean();
+  if (!exam) throw new HttpError(404, 'Session not found');
+  if (session.status !== 'active') throw new HttpError(409, 'Session is already closed');
+
+  const reason = String(req.body?.reason || 'Session terminated by exam proctor').trim().slice(0, 300);
+  const [questions, subs] = await Promise.all([
+    Question.find({ examId: session.examId }).sort({ order: 1 }).lean(),
+    Submission.find({ sessionId: session._id }),
+  ]);
+  const { autoScore, pendingReview } = await finalizeSessionSubmissions(session, questions, subs, exam);
+  session.status = 'submitted';
+  session.submittedAt = new Date();
+  session.terminatedByProctor = true;
+  session.terminationReason = reason;
+  await session.save();
+  cache.del(`sess:${session._id}`);
+
+  securityBus.publishSession(session._id, {
+    type: 'session_terminated',
+    reason,
+    terminatedAt: session.submittedAt.toISOString(),
+  });
+  securityBus.publish(exam.companyId, {
+    type: 'session_update',
+    examId: String(exam._id),
+    sessionId: String(session._id),
+    status: 'submitted',
+    riskScore: session.riskScore,
+    peakRiskScore: session.peakRiskScore,
+    alertsCount: session.alertsCount,
+    lastActivityAt: session.submittedAt.toISOString(),
+  });
+  logAuditAsync(req, 'security.session_terminate', { targetType: 'session', targetId: session._id, meta: { examId: exam._id, reason, autoScore, pendingReview } });
+  res.json({ ok: true, status: session.status, reason });
 });
 
 // Real-time Server-Sent Events (SSE) stream for HR monitors and alerts consoles.

@@ -31,6 +31,22 @@ describe('Coding Sandbox Security & Fail-Closed Hardening (Phase 6)', () => {
     expect(args).toContain('--user=65534:65534');
     expect(args).toContain('/tmp/eg-dir:/sandbox:ro');
     expect(args).toContain('/tmp:rw,noexec,nosuid,size=32m');
+
+    const cppArgs = evaluator.buildDockerArgs({
+      containerName: 'eg-cpp',
+      dir: '/tmp/eg-dir',
+      ext: 'cpp',
+      language: 'cpp',
+    });
+    expect(cppArgs.join(' ')).toMatch(/g\+\+ \/sandbox\/solution\.cpp/);
+
+    const javaArgs = evaluator.buildDockerArgs({
+      containerName: 'eg-java',
+      dir: '/tmp/eg-dir',
+      ext: 'java',
+      language: 'java',
+    });
+    expect(javaArgs.join(' ')).toMatch(/javac -d \/tmp \/sandbox\/Main\.java/);
   });
 
   test('validateExecutionInputs rejects unsupported languages and oversized payloads', () => {
@@ -82,5 +98,87 @@ describe('Coding Sandbox Security & Fail-Closed Hardening (Phase 6)', () => {
 
     const correct = evaluator.evaluateMcq(q, 1, { enabled: true, defaultNegative: 1 });
     expect(correct).toEqual({ score: 4, correct: true });
+  });
+
+  test('executes JavaScript in isolated --permission + vm sandbox, compares outputs accurately, and blocks host FS/env access', async () => {
+    delete process.env.CODE_SANDBOX_MODE;
+    const codingQ = {
+      type: 'coding',
+      marks: 20,
+      problem: { timeLimitSeconds: 4 },
+      testCases: [
+        { input: '5\n1 2 3 4 5', output: '15', hidden: true },
+        { input: '3\n-1 1 0', output: '0', hidden: true },
+      ],
+    };
+
+    const passingRes = await evaluator.evaluateSubmission(codingQ, {
+      language: 'javascript',
+      code: "const fs = require('fs'); const lines = fs.readFileSync(0, 'utf8').trim().split(/\\s+/); const n = Number(lines[0]); const sum = lines.slice(1, n + 1).reduce((a, b) => a + Number(b), 0); console.log(sum);",
+    });
+    expect(passingRes.status).toBe('evaluated');
+    expect(passingRes.score).toBe(20);
+    expect(passingRes.feedback).toMatch(/Passed 2\/2 hidden test cases/);
+
+    const wrongRes = await evaluator.evaluateSubmission(codingQ, {
+      language: 'javascript',
+      code: 'console.log(999);',
+    });
+    expect(wrongRes.status).toBe('evaluated');
+    expect(wrongRes.score).toBe(0);
+    expect(wrongRes.feedback).toMatch(/Passed 0\/2 hidden test cases.*expected "15", got "999"/);
+
+    const blockedRes = await evaluator.runCode({
+      language: 'javascript',
+      code: "console.log(process.env.JWT_SECRET || 'EMPTY'); require('fs').writeFileSync('pwn.txt', '1');",
+      testCases: [{ input: '', output: 'pwned' }],
+      timeLimitSeconds: 3,
+    });
+    expect(blockedRes.passed).toBe(0);
+    expect(blockedRes.results[0].stderr).toMatch(/disabled|denied|not a function/i);
+  });
+
+  test('executes Python coding submission with stdin/stdout normalization and expected comparison', async () => {
+    delete process.env.CODE_SANDBOX_MODE;
+    const codingQ = {
+      type: 'coding',
+      marks: 10,
+      problem: { timeLimitSeconds: 4 },
+      testCases: [{ input: '2 3', output: '5', hidden: true }],
+    };
+    const res = await evaluator.evaluateSubmission(codingQ, {
+      language: 'python',
+      code: 'import sys\na, b = map(int, sys.stdin.read().split())\nprint(a + b)\n',
+    });
+    if (res.status === 'evaluated') {
+      expect(res.score).toBe(10);
+      expect(res.feedback).toMatch(/Passed 1\/1/);
+    } else {
+      expect(res.status).toBe('pending_review');
+    }
+  });
+
+  test('supports single-compile Docker args and arbitrary Java public class names', () => {
+    expect(evaluator.extractJavaClassName('public class Solution { public static void main(String[] a) {} }')).toBe('Solution');
+    expect(evaluator.extractJavaClassName('class Helper {}')).toBe('Main');
+
+    const cmpArgs = evaluator.buildDockerCompileArgs({
+      containerName: 'eg-cmp-java',
+      dir: '/tmp/work1',
+      language: 'java',
+      filename: 'Solution.java',
+    });
+    expect(cmpArgs.join(' ')).toContain('--network=none');
+    expect(cmpArgs.join(' ')).toContain('javac -d /work /work/Solution.java');
+
+    const runArgs = evaluator.buildDockerCompiledRunArgs({
+      containerName: 'eg-run-java',
+      dir: '/tmp/work1',
+      language: 'java',
+      javaClass: 'Solution',
+    });
+    expect(runArgs).toContain('--read-only');
+    expect(runArgs).toContain('--cap-drop=ALL');
+    expect(runArgs.join(' ')).toContain('java -Xmx96m -cp /work Solution');
   });
 });

@@ -10,13 +10,14 @@ const connectDB = require('./src/config/db');
 const routes = require('./src/routes');
 const eventQueue = require('./src/services/eventQueue');
 const sessionSweeper = require('./src/services/sessionSweeper');
+const s3Cleanup = require('./src/services/s3Cleanup');
 const redis = require('./src/services/redisClient');
 const { notFound, errorHandler } = require('./src/middleware/error');
 
 // Lightweight gzip response compression (skips SSE streams and tiny payloads).
 function gzipMiddleware(req, res, next) {
   const accept = req.headers['accept-encoding'] || '';
-  if (!accept.includes('gzip') || req.path.endsWith('/security/stream')) return next();
+  if (!accept.includes('gzip') || req.path.endsWith('/stream')) return next();
 
   const origJson = res.json.bind(res);
   res.json = (body) => {
@@ -75,7 +76,7 @@ function createApp() {
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(cors({ origin: buildCorsOrigin(), credentials: true }));
   app.use(gzipMiddleware);
-  app.use(express.json({ limit: '1mb', type: ['application/json', 'text/plain'] }));
+  app.use(express.json({ limit: '1.5mb', type: ['application/json', 'text/plain'] }));
   app.use(cookieParser());
   app.use((req, res, next) => {
     if (req.body && typeof req.body === 'object') sanitizeBody(req.body);
@@ -100,6 +101,7 @@ async function main() {
   await connectDB();
   eventQueue.startStreamConsumer();
   sessionSweeper.startSweeper();
+  s3Cleanup.startCleanupScheduler();
   const app = createApp();
 
   const backlog = parseInt(process.env.TCP_BACKLOG || '4096', 10);

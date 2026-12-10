@@ -177,6 +177,9 @@ function sendVerificationEmail(user, token, baseUrl) {
 function sendInvitationEmail({ to, companyName, exam, token, baseUrl }) {
   const url = `${baseUrl || env.appBaseUrl}/candidate/invitation/${token}`;
   const neg = exam.negativeMarking?.enabled ? `<li style="color:#334155;font-size:14px;">Negative marking: -${escapeHtml(String(exam.negativeMarking.defaultNegative))} per wrong MCQ answer</li>` : '';
+  const agentNote = exam.monitoring?.agentRequired
+    ? `<li style="color:#334155;font-size:14px;">Desktop Companion Agent: <strong>Required</strong> (you can download and run the 1-click installer right from your invitation or instructions page before starting)</li>`
+    : '';
   const html = layout(
     `You are invited: ${exam.title}`,
     `<p style="color:#334155;font-size:14px;line-height:1.6;"><strong>${escapeHtml(companyName)}</strong> has invited you to take an online assessment on ExamGuard.</p>
@@ -184,7 +187,7 @@ function sendInvitationEmail({ to, companyName, exam, token, baseUrl }) {
        <li>Assessment: <strong>${escapeHtml(exam.title)}</strong> (${escapeHtml(exam.jobRole)})</li>
        <li>Window opens: ${fmt(exam.startAt)}</li>
        <li>Window closes: ${fmt(exam.endAt)}</li>
-       <li>Duration: ${exam.durationMinutes} minutes</li>${neg}
+       <li>Duration: ${exam.durationMinutes} minutes</li>${neg}${agentNote}
      </ul>
      <p style="color:#64748B;font-size:13px;">Use this invitation only on the device you will take the assessment with. Your activity inside the exam (tab switches, focus loss) may be recorded as contextual security signals for review by ${escapeHtml(companyName)}.</p>`,
     url,

@@ -1,3 +1,6 @@
+const fs = require('fs');
+const path = require('path');
+const env = require('../config/env');
 const Exam = require('../models/Exam');
 const ExamSession = require('../models/ExamSession');
 const eventQueue = require('../services/eventQueue');
@@ -7,6 +10,110 @@ const { HttpError, asyncHandler } = require('../utils/helpers');
 
 const ALLOWED_AGENT_TYPES = ['remote_desktop', 'prohibited_app', 'screen_share'];
 const FINDING_DEDUP_MS = 60000;
+
+const PLATFORM_SPECS = {
+  win: {
+    label: 'Windows (64-bit)',
+    envUrlKey: 'agentDownloadWinUrl',
+    files: ['ExamGuard-Agent-Setup.exe', 'examguard-agent.exe'],
+  },
+  mac: {
+    label: 'macOS',
+    envUrlKey: 'agentDownloadMacUrl',
+    files: ['ExamGuard-Agent-Setup.dmg', 'examguard-agent-mac'],
+  },
+  linux: {
+    label: 'Linux (x64)',
+    envUrlKey: 'agentDownloadLinuxUrl',
+    files: ['ExamGuard-Agent.AppImage', 'examguard-agent-linux'],
+  },
+};
+
+function getAgentDistDir() {
+  return process.env.AGENT_DIST_DIR || path.resolve(__dirname, '../../../agent/dist');
+}
+
+function resolvePlatformArtifact(platformKey) {
+  const spec = PLATFORM_SPECS[platformKey];
+  if (!spec) return null;
+
+  const externalUrl = String(env[spec.envUrlKey] || '').trim();
+  if (/^https?:\/\//i.test(externalUrl)) {
+    const filename = path.basename(externalUrl.split('?')[0]) || spec.files[0];
+    return {
+      platform: platformKey,
+      label: spec.label,
+      available: true,
+      external: true,
+      filename,
+      sizeBytes: null,
+      downloadUrl: externalUrl,
+      filePath: null,
+    };
+  }
+
+  const distDir = getAgentDistDir();
+  for (const fname of spec.files) {
+    const full = path.join(distDir, fname);
+    if (fs.existsSync(full)) {
+      const stat = fs.statSync(full);
+      if (stat.isFile() && stat.size > 0) {
+        return {
+          platform: platformKey,
+          label: spec.label,
+          available: true,
+          external: false,
+          filename: fname,
+          sizeBytes: stat.size,
+          downloadUrl: `/api/agent/download/${platformKey}`,
+          filePath: full,
+        };
+      }
+    }
+  }
+
+  return {
+    platform: platformKey,
+    label: spec.label,
+    available: false,
+    external: false,
+    filename: spec.files[0],
+    sizeBytes: null,
+    downloadUrl: null,
+    filePath: null,
+  };
+}
+
+exports.installerInfo = asyncHandler(async (_req, res) => {
+  const platforms = {};
+  for (const key of Object.keys(PLATFORM_SPECS)) {
+    const info = resolvePlatformArtifact(key);
+    const { filePath, ...publicInfo } = info;
+    platforms[key] = publicInfo;
+  }
+  res.json({
+    agentVersion: '1.0.0',
+    platforms,
+    anyAvailable: Object.values(platforms).some((p) => p.available),
+  });
+});
+
+exports.downloadInstaller = asyncHandler(async (req, res) => {
+  const key = String(req.params.platform || '').toLowerCase();
+  const artifact = resolvePlatformArtifact(key);
+  if (!artifact) throw new HttpError(400, 'Unknown platform; expected win, mac, or linux');
+  if (!artifact.available) {
+    throw new HttpError(
+      404,
+      `Desktop Companion Agent installer for ${artifact.label} is not yet hosted or built on this server.`
+    );
+  }
+  if (artifact.external) {
+    return res.redirect(302, artifact.downloadUrl);
+  }
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  return res.download(artifact.filePath, artifact.filename);
+});
 
 exports.heartbeat = asyncHandler(async (req, res) => {
   const session = req.agentSession;
