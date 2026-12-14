@@ -8,15 +8,22 @@ import { Button } from "@/components/ui/button";
 import { ClipboardList, Timer, ShieldAlert, PlayCircle, CheckCircle2, AlertCircle, Camera, Mic, Monitor, Zap, Loader2, Download, ExternalLink } from "lucide-react";
 
 const AGENT_HEALTH_URL = "http://127.0.0.1:47123/health";
+const AGENT_READINESS_URL = "http://127.0.0.1:47123/readiness";
 
 async function probeLocalAgentHealth() {
   const controller = new AbortController();
   const tid = setTimeout(() => controller.abort(), 2000);
   try {
     const res = await fetch(AGENT_HEALTH_URL, { signal: controller.signal, mode: "cors" });
-    return res.ok;
+    if (!res.ok) return { ok: false };
+    let readiness = null;
+    try {
+      const r2 = await fetch(AGENT_READINESS_URL, { mode: "cors" });
+      if (r2.ok) readiness = await r2.json();
+    } catch { /* optional readiness */ }
+    return { ok: true, readiness };
   } catch {
-    return false;
+    return { ok: false };
   } finally {
     clearTimeout(tid);
   }
@@ -76,10 +83,19 @@ function PreExamChecks({ exam, reg, onReady }) {
     if (agentRequired) {
       next[2] = { ...next[2], status: "checking" };
       setChecks([...next]);
-      const up = await probeLocalAgentHealth();
-      next[2] = up
-        ? { ...next[2], status: "passed", error: undefined }
-        : { ...next[2], status: "failed", error: "Not detected on 127.0.0.1:47123 — download & run the installer below, or launch it on the next screen" };
+      const probe = await probeLocalAgentHealth();
+      if (probe.ok && probe.readiness && probe.readiness.ready === false && probe.readiness.incompatibleApps?.length > 0) {
+        const names = probe.readiness.incompatibleApps.map((a) => a.processName).slice(0, 3).join(", ");
+        next[2] = {
+          ...next[2],
+          status: "failed",
+          error: `Agent detected active remote-control app(s): ${names}. Close them before starting.`,
+        };
+      } else {
+        next[2] = probe.ok
+          ? { ...next[2], status: "passed", error: undefined }
+          : { ...next[2], status: "failed", error: "Not detected on 127.0.0.1:47123 — download & run the installer below, or launch it on the next screen" };
+      }
     } else {
       next[2] = { ...next[2], status: "optional_skipped" };
     }
@@ -107,8 +123,8 @@ function PreExamChecks({ exam, reg, onReady }) {
       return undefined;
     }
     const timer = setInterval(async () => {
-      const up = await probeLocalAgentHealth();
-      if (up) {
+      const probe = await probeLocalAgentHealth();
+      if (probe.ok) {
         setChecks((prev) =>
           prev.map((c) => (c.id === "agent" ? { ...c, status: "passed", error: undefined } : c))
         );

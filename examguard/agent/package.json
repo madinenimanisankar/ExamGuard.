@@ -16,7 +16,14 @@
     "build:linux": "npx --yes @yao-pkg/pkg index.js --targets node22-linux-x64 --output dist/examguard-agent-linux"
   },
   "pkg": {
-    "assets": ["scanner.js", "setup-windows.js"]
+    "assets": [
+      "scanner.js",
+      "registry.js",
+      "sessionDetector.js",
+      "networkMonitor.js",
+      "managedMode.js",
+      "setup-windows.js"
+    ]
   },
   "engines": {
     "node": ">=18.0.0"

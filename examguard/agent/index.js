@@ -1,28 +1,109 @@
+const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { runOsScan } = require('./scanner');
+const { REGISTRY_VERSION, runFullScan } = require('./scanner');
+const { evaluateReadiness, checkWindowsManagedPolicies } = require('./managedMode');
 const { defaultWindowsInstallDir, installWindowsAt } = require('./setup-windows');
 
 const AGENT_PORT = parseInt(process.env.AGENT_PORT || '47123', 10);
-const AGENT_VERSION = '1.0.0';
-const HEARTBEAT_MS = 8000;
-const SCAN_MS = 5000;
+const AGENT_VERSION = '2.0.0';
+const DEFAULT_HEARTBEAT_MS = 8000;
+const DEFAULT_SCAN_MS = 5000;
+const MAX_PENDING_QUEUE = 500;
+const INSTANCE_ID = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(8).toString('hex');
 
-let state = {
+function getAgentDataDir() {
+  if (process.platform === 'win32') return defaultWindowsInstallDir();
+  return path.join(os.homedir(), '.examguard-agent');
+}
+
+const state = {
+  instanceId: INSTANCE_ID,
+  startedAt: new Date().toISOString(),
   token: null,
   apiUrl: null,
   prohibitedList: [],
+  managedPolicy: {},
   connected: false,
+  wasDisconnected: false,
+  unexpectedRestart: false,
+  previousInstanceId: null,
   lastHeartbeatAt: null,
   lastScanAt: null,
   lastFindings: [],
+  lastSessionAssessments: [],
   lastError: null,
+  clockSkewMs: 0,
+  seq: 0,
+  scanIntervalMs: DEFAULT_SCAN_MS,
+  heartbeatIntervalMs: DEFAULT_HEARTBEAT_MS,
+  pendingQueue: [],
 };
 
 let hbTimer = null;
 let scanTimer = null;
+
+function queueFilePath() {
+  return path.join(getAgentDataDir(), 'pending-events.json');
+}
+
+function lifecycleFilePath() {
+  return path.join(getAgentDataDir(), 'agent-lifecycle.json');
+}
+
+function loadPendingQueue() {
+  try {
+    const raw = fs.readFileSync(queueFilePath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) state.pendingQueue = parsed.slice(-MAX_PENDING_QUEUE);
+  } catch { /* ignore absent queue */ }
+}
+
+function savePendingQueue() {
+  try {
+    fs.mkdirSync(getAgentDataDir(), { recursive: true });
+    fs.writeFileSync(queueFilePath(), JSON.stringify(state.pendingQueue.slice(-MAX_PENDING_QUEUE)), 'utf8');
+  } catch { /* ignore disk write failures */ }
+}
+
+function enqueueOfflinePayload(payload) {
+  state.pendingQueue.push(payload);
+  if (state.pendingQueue.length > MAX_PENDING_QUEUE) {
+    state.pendingQueue.splice(0, state.pendingQueue.length - MAX_PENDING_QUEUE);
+  }
+  savePendingQueue();
+}
+
+function initLifecycleTracking() {
+  try {
+    fs.mkdirSync(getAgentDataDir(), { recursive: true });
+    if (fs.existsSync(lifecycleFilePath())) {
+      const prev = JSON.parse(fs.readFileSync(lifecycleFilePath(), 'utf8') || '{}');
+      if (prev && prev.cleanShutdown === false && prev.instanceId !== INSTANCE_ID) {
+        state.unexpectedRestart = true;
+        state.previousInstanceId = prev.instanceId || null;
+      }
+    }
+    fs.writeFileSync(
+      lifecycleFilePath(),
+      JSON.stringify({ instanceId: INSTANCE_ID, startedAt: state.startedAt, cleanShutdown: false }),
+      'utf8'
+    );
+  } catch { /* ignore */ }
+}
+
+function markCleanShutdown() {
+  try {
+    fs.mkdirSync(getAgentDataDir(), { recursive: true });
+    fs.writeFileSync(
+      lifecycleFilePath(),
+      JSON.stringify({ instanceId: INSTANCE_ID, stoppedAt: new Date().toISOString(), cleanShutdown: true }),
+      'utf8'
+    );
+  } catch { /* ignore */ }
+}
 
 function parseDeepLinkUri(raw) {
   if (!raw || typeof raw !== 'string' || !raw.toLowerCase().startsWith('examguard://')) return null;
@@ -96,21 +177,110 @@ async function postJson(url, token, body) {
   return data;
 }
 
+async function getJson(url, token) {
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+async function fetchAgentConfig() {
+  if (!state.token || !state.apiUrl) return;
+  try {
+    const cfg = await getJson(`${state.apiUrl}/api/agent/config`, state.token);
+    if (Array.isArray(cfg.prohibitedList)) state.prohibitedList = cfg.prohibitedList;
+    if (cfg.managedPolicy && typeof cfg.managedPolicy === 'object') state.managedPolicy = cfg.managedPolicy;
+    if (Number.isFinite(Number(cfg.scanIntervalMs)) && Number(cfg.scanIntervalMs) >= 3000) {
+      state.scanIntervalMs = Number(cfg.scanIntervalMs);
+    }
+    if (Number.isFinite(Number(cfg.heartbeatIntervalMs)) && Number(cfg.heartbeatIntervalMs) >= 4000) {
+      state.heartbeatIntervalMs = Number(cfg.heartbeatIntervalMs);
+    }
+    if (cfg.serverNow) {
+      state.clockSkewMs = new Date(cfg.serverNow).getTime() - Date.now();
+    }
+  } catch { /* keep defaults on older backends */ }
+}
+
+async function flushOfflineQueue() {
+  if (!state.token || !state.apiUrl || state.pendingQueue.length === 0) return;
+  while (state.pendingQueue.length > 0) {
+    const nextItem = state.pendingQueue[0];
+    try {
+      await postJson(`${state.apiUrl}/api/agent/security-events`, state.token, nextItem);
+      state.pendingQueue.shift();
+      savePendingQueue();
+    } catch (err) {
+      if (err.status === 404) {
+        // Fallback for legacy backend endpoints
+        try {
+          await postJson(`${state.apiUrl}/api/agent/telemetry`, state.token, nextItem);
+          state.pendingQueue.shift();
+          savePendingQueue();
+          continue;
+        } catch { /* keep in queue */ }
+      }
+      if (err.status === 401 || err.status === 409) {
+        state.pendingQueue = [];
+        savePendingQueue();
+      }
+      break;
+    }
+  }
+}
+
 async function sendHeartbeat() {
   if (!state.token || !state.apiUrl) return;
   try {
+    const wasDown = state.wasDisconnected;
     const resp = await postJson(`${state.apiUrl}/api/agent/heartbeat`, state.token, {
       platform: os.platform(),
       arch: os.arch(),
       agentVersion: AGENT_VERSION,
+      registryVersion: REGISTRY_VERSION,
       hostnameHash: hostFingerprint(),
+      instanceId: state.instanceId,
+      seq: state.seq,
+      unexpectedRestart: state.unexpectedRestart,
+      previousInstanceId: state.previousInstanceId,
+      pendingQueueCount: state.pendingQueue.length,
+      clientNow: new Date().toISOString(),
     });
     state.connected = true;
+    state.wasDisconnected = false;
     state.lastHeartbeatAt = new Date().toISOString();
     state.lastError = null;
+    if (resp.serverNow) {
+      state.clockSkewMs = new Date(resp.serverNow).getTime() - Date.now();
+    }
     if (Array.isArray(resp.prohibitedList)) state.prohibitedList = resp.prohibitedList;
+    if (wasDown) {
+      await sendAgentEventBatch({
+        lifecycleEvents: [{ type: 'network_recovered', detail: 'Companion Agent reconnected to backend' }],
+      });
+    }
+    if (state.unexpectedRestart) {
+      const prevId = state.previousInstanceId;
+      state.unexpectedRestart = false;
+      state.previousInstanceId = null;
+      await sendAgentEventBatch({
+        lifecycleEvents: [{
+          type: 'agent_restarted',
+          detail: `Companion Agent restarted unexpectedly (previous instance ${prevId || 'unknown'})`,
+        }],
+      });
+    }
+    await flushOfflineQueue();
   } catch (err) {
     state.connected = false;
+    state.wasDisconnected = true;
     state.lastError = err.message;
     if (err.status === 401 || err.status === 409) {
       console.log(`[agent] Exam session ended or revoked (${err.message}). Waiting for new pairing.`);
@@ -120,18 +290,59 @@ async function sendHeartbeat() {
   }
 }
 
+async function sendAgentEventBatch({ findings = [], sessionAssessments = [], lifecycleEvents = [] }) {
+  if (!state.token || !state.apiUrl) return;
+  if (findings.length === 0 && sessionAssessments.length === 0 && lifecycleEvents.length === 0) return;
+
+  state.seq += 1;
+  const payload = {
+    eventId: `${state.instanceId}:${state.seq}:${Date.now()}`,
+    instanceId: state.instanceId,
+    seq: state.seq,
+    agentVersion: AGENT_VERSION,
+    registryVersion: REGISTRY_VERSION,
+    observedAt: new Date().toISOString(),
+    findings,
+    sessionAssessments,
+    lifecycleEvents,
+  };
+
+  try {
+    await postJson(`${state.apiUrl}/api/agent/security-events`, state.token, payload);
+  } catch (err) {
+    if (err.status === 404 && findings.length > 0) {
+      try {
+        await postJson(`${state.apiUrl}/api/agent/telemetry`, state.token, payload);
+        return;
+      } catch (e2) {
+        enqueueOfflinePayload(payload);
+        throw e2;
+      }
+    }
+    if (err.status !== 401 && err.status !== 409) {
+      enqueueOfflinePayload(payload);
+    }
+    throw err;
+  }
+}
+
 async function scanAndReport() {
   if (!state.token || !state.apiUrl) return;
   try {
-    const findings = await runOsScan({ prohibitedList: state.prohibitedList });
+    const scanOut = await runFullScan({ prohibitedList: state.prohibitedList });
     state.lastScanAt = new Date().toISOString();
-    state.lastFindings = findings;
-    if (findings.length > 0) {
-      console.log(`[agent] Detected ${findings.length} indicator(s):`, findings.map((f) => f.processName).join(', '));
-      await postJson(`${state.apiUrl}/api/agent/telemetry`, state.token, { findings });
+    state.lastFindings = scanOut.findings || [];
+    state.lastSessionAssessments = scanOut.sessionAssessments || [];
+    if (state.lastFindings.length > 0) {
+      console.log(`[agent] Detected ${state.lastFindings.length} indicator(s):`, state.lastFindings.map((f) => f.processName).join(', '));
+      await sendAgentEventBatch({
+        findings: state.lastFindings,
+        sessionAssessments: state.lastSessionAssessments,
+      });
     }
   } catch (err) {
     state.lastError = err.message;
+    console.warn('[agent] Telemetry post failed (queued safely if offline):', err.message);
   }
 }
 
@@ -146,13 +357,14 @@ async function pairSession({ token, apiUrl }) {
   state.token = String(token || '').trim();
   state.apiUrl = cleanApi;
   state.lastError = null;
+  await fetchAgentConfig();
   await sendHeartbeat();
   if (!state.connected) {
     throw new Error(state.lastError || 'Could not reach ExamGuard backend');
   }
   await scanAndReport();
-  hbTimer = setInterval(sendHeartbeat, HEARTBEAT_MS);
-  scanTimer = setInterval(scanAndReport, SCAN_MS);
+  hbTimer = setInterval(sendHeartbeat, state.heartbeatIntervalMs);
+  scanTimer = setInterval(scanAndReport, state.scanIntervalMs);
   console.log(`[agent] Paired successfully with ${cleanApi}`);
 }
 
@@ -207,12 +419,37 @@ function startBridgeServer(onBusy) {
       res.end(JSON.stringify({
         ok: true,
         version: AGENT_VERSION,
+        registryVersion: REGISTRY_VERSION,
+        instanceId: state.instanceId,
         platform: os.platform(),
         connected: state.connected,
         lastHeartbeatAt: state.lastHeartbeatAt,
         lastScanAt: state.lastScanAt,
         findingsCount: state.lastFindings.length,
+        pendingQueueCount: state.pendingQueue.length,
+        clockSkewMs: state.clockSkewMs,
       }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/readiness') {
+      (async () => {
+        try {
+          const [scanOut, policies] = await Promise.all([
+            runFullScan({ prohibitedList: state.prohibitedList }),
+            checkWindowsManagedPolicies(),
+          ]);
+          const readiness = evaluateReadiness({
+            findings: scanOut.findings,
+            sessionState: scanOut.sessionAssessments,
+            managedPolicy: state.managedPolicy,
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, version: AGENT_VERSION, registryVersion: REGISTRY_VERSION, policies, ...readiness }));
+        } catch (e) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: e.message }));
+        }
+      })();
       return;
     }
     if (req.method === 'POST' && req.url === '/pair') {
@@ -304,7 +541,13 @@ if (require.main === module) {
       console.log('[agent] Background launch took longer than expected; continuing in this window.');
     }
 
+    initLifecycleTracking();
+    loadPendingQueue();
+    process.on('SIGINT', () => { markCleanShutdown(); process.exit(0); });
+    process.on('SIGTERM', () => { markCleanShutdown(); process.exit(0); });
+
     startBridgeServer(async () => {
+      markCleanShutdown();
       if (args.token) {
         try {
           await forwardPairToRunningAgent({ token: args.token, apiUrl: args.apiUrl });
@@ -327,9 +570,11 @@ if (require.main === module) {
 }
 
 module.exports = {
+  AGENT_VERSION,
   parseArgs,
   parseDeepLinkUri,
   shouldAutoSelfInstall,
+  enqueueOfflinePayload,
   pairSession,
   stopLoops,
   startBridgeServer,

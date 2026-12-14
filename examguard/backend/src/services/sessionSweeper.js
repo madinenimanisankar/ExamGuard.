@@ -2,16 +2,22 @@
 // past endsAt + SUBMIT_GRACE_SECONDS. Uses Redis distributed locking when available
 // plus atomic MongoDB status transitions so multiple instances never double-process.
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const ExamSession = require('../models/ExamSession');
 const Exam = require('../models/Exam');
 const Question = require('../models/Question');
 const Submission = require('../models/Submission');
 const AuditLog = require('../models/AuditLog');
+const AgentHeartbeat = require('../models/AgentHeartbeat');
 const evaluator = require('./evaluator');
+const eventQueue = require('./eventQueue');
+const securityBus = require('./securityBus');
+const remoteRisk = require('./remoteAssistanceRiskEngine');
 const redis = require('./redisClient');
 const cache = require('../utils/cache');
 
 const SUBMIT_GRACE_SECONDS = 60;
+const AGENT_TIMEOUT_MS = parseInt(process.env.AGENT_HEARTBEAT_TIMEOUT_MS || '30000', 10);
 const SWEEP_INTERVAL_MS = parseInt(process.env.SWEEP_INTERVAL_MS || '30000', 10);
 const LOCK_KEY = 'lock:examguard:session_sweeper';
 const INSTANCE_ID = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
@@ -45,6 +51,85 @@ async function finalizeSessionSubmissions(session, questions, existingSubs, exam
   }
   await Promise.all(evalOps);
   return { autoScore: Math.round(autoScore * 100) / 100, pendingReview };
+}
+
+async function checkAgentHeartbeatTimeouts(now = new Date()) {
+  const staleCutoff = new Date(now.getTime() - AGENT_TIMEOUT_MS);
+  const staleCandidates = await ExamSession.find({
+    status: 'active',
+    agentStatus: 'active',
+    agentLastSeenAt: { $lte: staleCutoff },
+  })
+    .select('_id examId candidateId monitoringInterruptedCount remoteAssistanceRisk')
+    .limit(100)
+    .lean();
+
+  let interrupted = 0;
+  for (const s of staleCandidates) {
+    const claimed = await ExamSession.findOneAndUpdate(
+      { _id: s._id, status: 'active', agentStatus: 'active' },
+      {
+        $set: { agentStatus: 'stale', lastMonitoringInterruptionAt: now },
+        $inc: { monitoringInterruptedCount: 1 },
+      },
+      { new: true }
+    );
+    if (!claimed) continue;
+    cache.del(`sess:${claimed._id}`);
+
+    const exam = await Exam.findById(claimed.examId).select('_id companyId monitoring').lean();
+    if (!exam) continue;
+
+    await AgentHeartbeat.create({
+      sessionId: claimed._id,
+      examId: exam._id,
+      companyId: exam.companyId,
+      candidateId: claimed.candidateId,
+      status: 'monitoring_interrupted',
+      detail: `No heartbeat received within ${Math.round(AGENT_TIMEOUT_MS / 1000)}s`,
+      observedAt: now,
+    }).catch(() => {});
+
+    await eventQueue
+      .enqueue({
+        exam,
+        session: claimed,
+        items: [
+          {
+            type: 'monitoring_interrupted',
+            source: 'agent',
+            occurredAt: now,
+            meta: {
+              processName: 'examguard-agent',
+              check: 'heartbeat_timeout',
+              detail: 'MONITORING_INTERRUPTED: Desktop Companion Agent stopped heartbeating during active exam',
+            },
+          },
+        ],
+      })
+      .catch(() => {});
+
+    await remoteRisk
+      .ingestAgentFindings({
+        exam,
+        session: claimed,
+        findings: [],
+        lifecycleEvents: [{ type: 'monitoring_interrupted', detail: 'Agent heartbeat timed out' }],
+        observedAt: now,
+      })
+      .catch(() => {});
+
+    securityBus.publish(exam.companyId, {
+      type: 'session_update',
+      examId: String(exam._id),
+      sessionId: String(claimed._id),
+      agentStatus: 'stale',
+      monitoringInterrupted: true,
+      at: now,
+    });
+    interrupted += 1;
+  }
+  return interrupted;
 }
 
 async function sweepOnce() {
@@ -94,6 +179,9 @@ async function sweepOnce() {
       }).catch(() => {});
       swept += 1;
     }
+    if (mongoose.connection.readyState === 1) {
+      await checkAgentHeartbeatTimeouts(new Date());
+    }
     return { swept };
   } catch (e) {
     console.error('[sweeper] error:', e.message);
@@ -120,6 +208,8 @@ function stopSweeper() {
 
 module.exports = {
   SUBMIT_GRACE_SECONDS,
+  AGENT_TIMEOUT_MS,
+  checkAgentHeartbeatTimeouts,
   finalizeSessionSubmissions,
   sweepOnce,
   startSweeper,

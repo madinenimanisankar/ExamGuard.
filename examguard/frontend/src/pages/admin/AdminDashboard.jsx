@@ -4,6 +4,7 @@ import http, { apiError, cachedGet, invalidateCache } from "@/utils/api";
 import { useAuth } from "@/context/AuthContext";
 import { useDebouncedValue } from "@/hooks/use-debounce";
 import { PageHead, Stat, StatusPill, RiskBadge, PaginationBar } from "@/components/bits";
+import RemoteAssistancePanel from "@/components/RemoteAssistancePanel";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -277,6 +278,7 @@ export default function AdminDashboard() {
           <TabsTrigger value="users" data-testid="admin-tab-users">Users</TabsTrigger>
           <TabsTrigger value="exams" data-testid="admin-tab-exams">Exams &amp; Reports</TabsTrigger>
           <TabsTrigger value="alerts" data-testid="admin-tab-alerts">Alerts</TabsTrigger>
+          <TabsTrigger value="remote" data-testid="admin-tab-remote">Remote Assistance</TabsTrigger>
           <TabsTrigger value="audit" data-testid="admin-tab-audit">Audit log</TabsTrigger>
           <TabsTrigger value="health" data-testid="admin-tab-health">System Health</TabsTrigger>
         </TabsList>
@@ -726,6 +728,10 @@ export default function AdminDashboard() {
               </div>
             </div>
           )}
+        </TabsContent>
+
+        <TabsContent value="remote" className="mt-6">
+          <RemoteAssistancePanel />
         </TabsContent>
       </Tabs>
 

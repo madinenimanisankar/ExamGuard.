@@ -65,6 +65,20 @@ const examSchema = new Schema(
         type: { medium: { type: Number, default: 40 }, high: { type: Number, default: 70 }, critical: { type: Number, default: 90 } },
         default: () => ({}),
       },
+      remoteAssistanceThresholds: {
+        type: {
+          moderate: { type: Number, default: 20 },
+          elevated: { type: Number, default: 40 },
+          high: { type: Number, default: 60 },
+          critical: { type: Number, default: 80 },
+        },
+        default: () => ({}),
+      },
+      managedMode: {
+        enabled: { type: Boolean, default: false },
+        kioskRequired: { type: Boolean, default: false },
+        approvedApps: { type: [String], default: [] },
+      },
       prohibitedList: { type: [String], default: ['parsec', 'tightvnc', 'anydesk', 'teamviewer', 'rustdesk', 'remote desktop', 'vnc', 'ammyy', 'ultraviewer'] },
     },
     resultVisibility: { type: String, enum: ['manual', 'immediate', 'after_end'], default: 'manual' },

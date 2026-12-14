@@ -210,6 +210,15 @@ exports.updateMonitoring = asyncHandler(async (req, res) => {
     fullscreenRequired: Boolean(monitoring.fullscreenRequired),
     agentRequired: monitoring.agentRequired == null ? req.exam.monitoring.agentRequired : Boolean(monitoring.agentRequired),
     mediaRequired: monitoring.mediaRequired == null ? (req.exam.monitoring.mediaRequired ?? true) : Boolean(monitoring.mediaRequired),
+    managedMode: monitoring.managedMode
+      ? {
+          enabled: Boolean(monitoring.managedMode.enabled),
+          kioskRequired: Boolean(monitoring.managedMode.kioskRequired),
+          approvedApps: Array.isArray(monitoring.managedMode.approvedApps)
+            ? monitoring.managedMode.approvedApps.map((s) => String(s).trim().slice(0, 60)).filter(Boolean).slice(0, 20)
+            : [],
+        }
+      : req.exam.monitoring.managedMode,
     simulatorEnabled: false,
     weights: { ...req.exam.monitoring.weights.toObject(), ...(monitoring.weights || {}) },
     thresholds: { medium, high, critical },

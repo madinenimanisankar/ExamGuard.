@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import http, { apiError, SSE_URL, cachedGet, invalidateCache } from "@/utils/api";
 import { useDebouncedValue } from "@/hooks/use-debounce";
 import { RiskBadge, StatusPill, PaginationBar } from "@/components/bits";
+import RemoteAssistancePanel from "@/components/RemoteAssistancePanel";
 import { Button } from "@/components/ui/button";
 import { Radar, ShieldAlert, RefreshCw, Loader2, Download, X } from "lucide-react";
 
@@ -41,6 +42,7 @@ export default function AlertsConsole() {
   const [reviewing, setReviewing] = useState(false);
   const [bulkReviewing, setBulkReviewing] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [consoleView, setConsoleView] = useState("alerts");
 
   const load = useCallback((force = false) => {
     const params = new URLSearchParams({ page: String(page), limit: "25" });
@@ -178,6 +180,24 @@ export default function AlertsConsole() {
         </div>
 
         <div className="flex flex-wrap gap-2">
+          <div className="inline-flex rounded-lg border bg-white p-0.5">
+            <button
+              type="button"
+              onClick={() => setConsoleView("alerts")}
+              data-testid="view-all-alerts-tab"
+              className={`rounded-md px-3 py-1 text-xs font-medium ${consoleView === "alerts" ? "bg-slate-900 text-white" : "text-slate-600 hover:text-slate-900"}`}
+            >
+              Security Alerts
+            </button>
+            <button
+              type="button"
+              onClick={() => setConsoleView("remote")}
+              data-testid="view-remote-assistance-tab"
+              className={`rounded-md px-3 py-1 text-xs font-medium ${consoleView === "remote" ? "bg-slate-900 text-white" : "text-slate-600 hover:text-slate-900"}`}
+            >
+              Remote Assistance
+            </button>
+          </div>
           <Button size="sm" onClick={() => load(true)} data-testid="alerts-refresh-button" className="gap-2">
             <RefreshCw className="h-4 w-4" /> Refresh
           </Button>
@@ -186,6 +206,11 @@ export default function AlertsConsole() {
           </Button>
         </div>
       </div>
+
+      {consoleView === "remote" ? (
+        <RemoteAssistancePanel />
+      ) : (
+        <>
 
       <div className="mb-6 flex flex-wrap items-center gap-3">
         <input
@@ -339,11 +364,16 @@ export default function AlertsConsole() {
                 <h3 className="mt-6 text-xs font-bold uppercase tracking-wider text-slate-400">Evidence</h3>
                 <div className="mt-2 space-y-1.5" data-testid="alert-evidence">
                   {selected.evidence?.map((e, i) => (
-                    <div key={i} className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-700">
-                      <span className="font-medium">
-                        {String(e.eventType || e.type || "event").replace(/_/g, " ")}
-                        {e.meta?.processName ? ` — ${e.meta.processName}` : ""}
-                      </span>
+                    <div key={i} className="flex items-start justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-700">
+                      <div className="min-w-0">
+                        <p className="font-medium">
+                          {String(e.eventType || e.type || "event").replace(/_/g, " ")}
+                          {e.meta?.processName ? ` — ${e.meta.processName}` : ""}
+                        </p>
+                        {e.meta?.detail && (
+                          <p className="mt-0.5 break-words text-[11px] text-slate-500">{e.meta.detail}</p>
+                        )}
+                      </div>
                       <div className="flex shrink-0 items-center gap-2">
                         <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${e.source === "simulation" ? "bg-amber-100 text-amber-800" : e.source === "agent" ? "bg-violet-100 text-violet-700" : "bg-emerald-100 text-emerald-800"}`}>
                           {sourceBadgeLabel(e.source)}
@@ -392,6 +422,8 @@ export default function AlertsConsole() {
             )}
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

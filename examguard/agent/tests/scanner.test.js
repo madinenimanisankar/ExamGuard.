@@ -2,10 +2,16 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const {
   parseWindowsTasklistCsv,
+  parseWindowsProcessInspection,
+  parseWindowsServicesAndWindows,
   parseLinuxPsOutput,
   parseNetstatPorts,
   parseWindowsEnvironmentCheck,
 } = require('../scanner');
+const { APPLICATION_REGISTRY, getRegistrySummary } = require('../registry');
+const { SESSION_STAGES, parseQwinstaOutput, classifyRemoteSessionState } = require('../sessionDetector');
+const { NetworkDeltaTracker } = require('../networkMonitor');
+const { evaluateReadiness } = require('../managedMode');
 const { parseDeepLinkUri, parseArgs, shouldAutoSelfInstall } = require('../index');
 const { buildRegistryCommands } = require('../setup-windows');
 
@@ -128,5 +134,153 @@ describe('ExamGuard Companion Agent OS Scanners', () => {
       }),
       true
     );
+  });
+
+  it('detects Chrome Remote Desktop processes, Windows service, and browser window titles', () => {
+    const csv = [
+      '"remoting_native_messaging_host.exe","3210","Console","1","28,000 K"',
+      '"remoting_desktop.exe","4112","Console","1","45,100 K"',
+    ].join('\n');
+    const procFindings = parseWindowsTasklistCsv(csv);
+    assert.equal(procFindings.length, 2);
+    assert.equal(procFindings[0].type, 'remote_desktop');
+    assert.equal(procFindings[1].type, 'remote_desktop');
+
+    const svcAndWin = parseWindowsServicesAndWindows({
+      services: [
+        { name: 'chromoting', displayName: 'Chrome Remote Desktop Service', pathName: 'C:\\Program Files\\Google\\Chrome Remote Desktop\\remoting_host.exe' },
+      ],
+      windows: [
+        { processName: 'chrome', title: 'Chrome Remote Desktop - Google Chrome' },
+      ],
+    });
+    assert.equal(svcAndWin.length, 2);
+    assert.equal(svcAndWin[0].check, 'windows_service');
+    assert.equal(svcAndWin[1].check, 'window_title');
+  });
+
+  it('detects renamed TightVNC / Parsec disguised as microsoft.exe via PE metadata, unsigned masquerade, and PID sockets', () => {
+    const procs = [
+      {
+        pid: 6420,
+        name: 'microsoft.exe',
+        path: 'C:\\Users\\cand\\Desktop\\microsoft.exe',
+        originalFilename: 'tvnserver.exe',
+        productName: 'TightVNC',
+        companyName: 'GlavSoft LLC',
+        signerStatus: 'NotSigned',
+      },
+      {
+        pid: 7770,
+        name: 'microsoft_update.exe',
+        path: 'C:\\Users\\cand\\Downloads\\microsoft_update.exe',
+        originalFilename: '',
+        productName: '',
+        companyName: '',
+        signerStatus: 'NotSigned',
+      },
+      {
+        pid: 8880,
+        name: 'MicrosoftEdgeUpdate.exe',
+        path: 'C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\MicrosoftEdgeUpdate.exe',
+        originalFilename: 'MicrosoftEdgeUpdate.exe',
+        productName: 'Microsoft Edge Update',
+        companyName: 'Microsoft Corporation',
+        signerSubject: 'CN=Microsoft Corporation, O=Microsoft Corporation',
+        signerStatus: 'Valid',
+      },
+    ];
+
+    const procFindings = parseWindowsProcessInspection(procs, [], 9999);
+    assert.equal(procFindings.length, 2);
+    assert.equal(procFindings[0].type, 'remote_desktop');
+    assert.equal(procFindings[0].check, 'pe_metadata_masquerade');
+    assert.match(procFindings[0].processName, /renamed tvnserver\.exe/);
+    assert.match(procFindings[0].detail, /TightVNC/);
+    assert.equal(procFindings[1].type, 'prohibited_app');
+    assert.equal(procFindings[1].check, 'masqueraded_system_name');
+
+    const netstatOut = [
+      '  TCP    0.0.0.0:5900           0.0.0.0:0              LISTENING       6420',
+      '  UDP    0.0.0.0:8000           *:*                                    6420',
+    ].join('\n');
+    const pidMap = new Map([[6420, procs[0]]]);
+    const netFindings = parseNetstatPorts(netstatOut, pidMap);
+    assert.equal(netFindings.length, 2);
+    assert.match(netFindings[0].processName, /microsoft\.exe/);
+    assert.match(netFindings[0].detail, /PID 6420/);
+  });
+
+  it('covers all 14 required remote-assistance apps and zero false-positives on accessibility/benign HTTPS', () => {
+    const summary = getRegistrySummary();
+    const ids = new Set(summary.applications.map((a) => a.id));
+    for (const required of [
+      'anydesk', 'teamviewer', 'rustdesk', 'splashtop', 'parsec', 'moonlight',
+      'tightvnc', 'ultravnc', 'realvnc', 'windows_rdp', 'quick_assist',
+      'chrome_remote_desktop', 'connectwise_control', 'dwservice',
+    ]) {
+      assert.ok(ids.has(required), `Missing registry app: ${required}`);
+    }
+    assert.ok(APPLICATION_REGISTRY.length >= 14);
+
+    // Accessibility tools & normal Chrome HTTPS 443 must NEVER produce findings
+    const benignProcs = [
+      { pid: 101, name: 'narrator.exe', path: 'C:\\Windows\\System32\\narrator.exe', signerStatus: 'Valid', signerSubject: 'CN=Microsoft Windows' },
+      { pid: 102, name: 'nvda.exe', path: 'C:\\Program Files (x86)\\NVDA\\nvda.exe', signerStatus: 'Valid' },
+      { pid: 103, name: 'chrome.exe', path: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', signerStatus: 'Valid', signerSubject: 'CN=Google LLC' },
+    ];
+    assert.equal(parseWindowsProcessInspection(benignProcs, [], 9999).length, 0);
+
+    // Renamed remote-access binary carrying vendor PE metadata MUST still match
+    const renamedProcs = [
+      { pid: 104, name: 'microsoft_helper.exe', path: 'C:\\Users\\test\\Desktop\\microsoft_helper.exe', companyName: 'AnyDesk Software GmbH', signerStatus: 'Valid' },
+    ];
+    const renamedFindings = parseWindowsProcessInspection(renamedProcs, [], 9999);
+    assert.equal(renamedFindings.length, 1);
+    assert.equal(renamedFindings[0].appId, 'anydesk');
+    assert.equal(renamedFindings[0].check, 'pe_metadata_masquerade');
+
+    const normalNet = '  TCP    192.168.1.10:55210     142.250.190.46:443     ESTABLISHED     103';
+    assert.equal(parseNetstatPorts(normalNet, new Map([[103, benignProcs[2]]])).length, 0);
+  });
+
+  it('differentiates installed vs running vs confirmed remote sessions across qwinsta and correlated signals', () => {
+    const installedOnly = classifyRemoteSessionState({
+      installedPrograms: [{ appId: 'anydesk', name: 'AnyDesk' }],
+    });
+    assert.equal(installedOnly[0].sessionStage, SESSION_STAGES.INSTALLED);
+    assert.equal(installedOnly[0].confirmed, false);
+
+    const runningOnly = classifyRemoteSessionState({
+      processFindings: [{ appId: 'teamviewer', application: 'TeamViewer', processName: 'TeamViewer.exe', check: 'os_process' }],
+    });
+    assert.equal(runningOnly[0].sessionStage, SESSION_STAGES.RUNNING);
+    assert.equal(runningOnly[0].confirmed, false);
+
+    const qwinstaOut = [
+      ' SESSIONNAME       USERNAME                 ID  STATE   TYPE        DEVICE',
+      ' services                                    0  Disc',
+      '>console           candidate                 1  Active  wdcon',
+      ' rdp-tcp#0         helper                    2  Active  rdpwd',
+    ].join('\n');
+    const qSessions = parseQwinstaOutput(qwinstaOut);
+    assert.equal(qSessions.length, 1);
+
+    const confirmed = classifyRemoteSessionState({ qwinstaSessions: qSessions });
+    assert.equal(confirmed[0].sessionStage, SESSION_STAGES.SESSION_CONFIRMED);
+    assert.equal(confirmed[0].confirmed, true);
+
+    const tracker = new NetworkDeltaTracker();
+    const d1 = tracker.diff([{ pid: 1, protocol: 'TCP', localAddress: '0.0.0.0:5900', remoteAddress: '0.0.0.0:0', state: 'LISTENING' }]);
+    assert.equal(d1.added.length, 1);
+    const d2 = tracker.diff([{ pid: 1, protocol: 'TCP', localAddress: '0.0.0.0:5900', remoteAddress: '0.0.0.0:0', state: 'LISTENING' }]);
+    assert.equal(d2.added.length, 0);
+
+    const readiness = evaluateReadiness({
+      findings: [{ appId: 'anydesk', processName: 'AnyDesk.exe', check: 'os_process', detail: 'Active' }],
+      managedPolicy: { enabled: true, approvedApps: [] },
+    });
+    assert.equal(readiness.ready, false);
+    assert.equal(readiness.incompatibleApps.length, 1);
   });
 });

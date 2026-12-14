@@ -53,7 +53,7 @@ class DistributedQueueUnavailableError extends Error {
 }
 
 function requiresDistributedQueue() {
-  return env.nodeEnv === 'production' || process.env.REQUIRE_DISTRIBUTED_QUEUE === 'true';
+  return process.env.REQUIRE_DISTRIBUTED_QUEUE === 'true' || redis.isEnabled();
 }
 
 function ensureTimer() {

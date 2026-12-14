@@ -194,6 +194,58 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
     expect(await screen.findByTestId("admin-system-health")).toBeInTheDocument();
     expect(screen.getByTestId("health-db")).toHaveTextContent("connected");
     expect(screen.getByTestId("health-memory")).toHaveTextContent("85 / 42 MB");
+
+    http.get.mockImplementation((url) => {
+      if (url.includes("/admin/security/remote-access/summary")) {
+        return Promise.resolve({
+          data: {
+            totalMonitoredCandidates: 12,
+            healthyAgents: 11,
+            monitoringInterruptions: 1,
+            detectedRemoteApplications: 2,
+            confirmedRemoteSessions: 1,
+            highRiskIncidents: 1,
+            criticalIncidents: 1,
+            pendingHrInvestigations: 2,
+          },
+        });
+      }
+      if (url.includes("/admin/security/remote-access")) {
+        return Promise.resolve({
+          data: {
+            incidents: [
+              {
+                _id: "inc-ra-1",
+                application: "TightVNC",
+                processName: "microsoft.exe [renamed tvnserver.exe]",
+                sessionStage: "session_confirmed",
+                confirmedSession: true,
+                agentHealth: "healthy",
+                confidence: 0.96,
+                riskScore: 88,
+                riskLevel: "critical",
+                detectionMethods: ["pe_metadata_masquerade", "network_port"],
+                explanation: "Confirmed renamed TightVNC session",
+                candidateId: { name: "Alex", email: "alex@test.com" },
+                examId: { title: "Systems Exam" },
+                companyId: { name: "Acme Corp" },
+                review: { status: "new" },
+                lastSeenAt: new Date().toISOString(),
+              },
+            ],
+            pagination: { page: 1, limit: 25, total: 1, totalPages: 1 },
+          },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    fireEvent.mouseDown(screen.getByTestId("admin-tab-remote"));
+    fireEvent.click(screen.getByTestId("admin-tab-remote"));
+    expect(await screen.findByTestId("remote-assistance-panel")).toBeInTheDocument();
+    expect(await screen.findByTestId("ra-incident-card-inc-ra-1")).toBeInTheDocument();
+    expect(screen.getByTestId("ra-stat-confirmed")).toHaveTextContent("1");
+    expect(screen.getByTestId("ra-incident-card-inc-ra-1")).toHaveTextContent(/CONFIRMED SESSION/);
   });
 
   test("ExamMonitor renders session rows with valid id keys", async () => {

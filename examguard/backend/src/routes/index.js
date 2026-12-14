@@ -9,6 +9,7 @@ const invitations = require('../controllers/invitationController');
 const attempts = require('../controllers/attemptController');
 const security = require('../controllers/securityController');
 const agent = require('../controllers/agentController');
+const remoteAccess = require('../controllers/remoteAccessController');
 const results = require('../controllers/resultController');
 const admin = require('../controllers/adminController');
 const eventQueue = require('../services/eventQueue');
@@ -143,8 +144,17 @@ router.get('/attempts/my-result/:examId', requireAuth, requireRole('candidate'),
 // ---- Desktop Companion Agent (downloadable installers & signed telemetry) ----
 router.get('/agent/installer-info', agent.installerInfo);
 router.get('/agent/download/:platform', agent.downloadInstaller);
+router.get('/agent/config', requireAgentAuth, agent.config);
 router.post('/agent/heartbeat', requireAgentAuth, agent.heartbeat);
 router.post('/agent/telemetry', eventLimiter, requireAgentAuth, agent.telemetry);
+router.post('/agent/security-events', eventLimiter, requireAgentAuth, agent.securityEvents);
+
+// ---- Remote Assistance Security Console (Admin + company-scoped HR) ----
+router.get('/admin/security/remote-access', requireAuth, requireRole('admin', 'hr'), remoteAccess.list);
+router.get('/admin/security/remote-access/summary', requireAuth, requireRole('admin', 'hr'), remoteAccess.summary);
+router.get('/admin/security/remote-access/export', requireAuth, requireRole('admin', 'hr'), remoteAccess.exportCsv);
+router.get('/admin/security/remote-access/:incidentId', requireAuth, requireRole('admin', 'hr'), remoteAccess.detail);
+router.patch('/admin/security/remote-access/:incidentId/review', requireAuth, requireRole('admin', 'hr'), remoteAccess.review);
 
 // ---- Platform admin ----
 router.get('/admin/overview', requireAuth, requireRole('admin'), admin.overview);

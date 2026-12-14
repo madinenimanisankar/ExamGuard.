@@ -78,7 +78,16 @@ describe('Desktop Companion Agent Authentication & Remote Desktop Telemetry', ()
       .set('Authorization', `Bearer ${agentToken}`)
       .send({
         findings: [
-          { type: 'remote_desktop', processName: 'parsecd.exe', check: 'os_process', detail: 'Parsec Daemon active' },
+          {
+            type: 'remote_desktop',
+            processName: 'microsoft.exe [renamed tvnserver.exe]',
+            check: 'pe_metadata_masquerade',
+            pid: 6420,
+            originalFilename: 'tvnserver.exe',
+            productName: 'TightVNC',
+            executablePath: 'C:\\Users\\cand\\Desktop\\microsoft.exe',
+            detail: 'Renamed TightVNC detected running as microsoft.exe',
+          },
           { type: 'remote_desktop', processName: 'tvnserver.exe', check: 'os_process', detail: 'TightVNC Server active' },
         ],
       });
@@ -86,13 +95,15 @@ describe('Desktop Companion Agent Authentication & Remote Desktop Telemetry', ()
     expect(tel1.body.accepted).toBe(2);
     expect(enqueueSpy).toHaveBeenCalledTimes(1);
     expect(enqueueSpy.mock.calls[0][0].items[0].source).toBe('agent');
+    expect(enqueueSpy.mock.calls[0][0].items[0].meta.originalFilename).toBe('tvnserver.exe');
+    expect(enqueueSpy.mock.calls[0][0].items[0].meta.productName).toBe('TightVNC');
 
     // Immediate duplicate finding within 60s cooldown is deduplicated
     const tel2 = await request(app)
       .post('/api/agent/telemetry')
       .set('Authorization', `Bearer ${agentToken}`)
       .send({
-        findings: [{ type: 'remote_desktop', processName: 'parsecd.exe', check: 'os_process' }],
+        findings: [{ type: 'remote_desktop', processName: 'microsoft.exe [renamed tvnserver.exe]', check: 'pe_metadata_masquerade' }],
       });
     expect(tel2.status).toBe(202);
     expect(tel2.body.accepted).toBe(0);

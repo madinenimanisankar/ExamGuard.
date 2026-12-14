@@ -115,7 +115,15 @@ export default function ExamMonitor() {
             }
             return prev.map((s) =>
               (s.id || s._id) === d.sessionId
-                ? { ...s, riskScore: d.riskScore, peakRiskScore: d.peakRiskScore ?? s.peakRiskScore, alertsCount: d.alertsCount ?? s.alertsCount, lastActivityAt: d.lastActivityAt }
+                ? {
+                    ...s,
+                    riskScore: d.riskScore ?? s.riskScore,
+                    peakRiskScore: d.peakRiskScore ?? s.peakRiskScore,
+                    alertsCount: d.alertsCount ?? s.alertsCount,
+                    agentStatus: d.agentStatus ?? s.agentStatus,
+                    agentLastSeenAt: d.agentLastSeenAt ?? s.agentLastSeenAt,
+                    lastActivityAt: d.lastActivityAt ?? s.lastActivityAt,
+                  }
                 : s
             );
           });
