@@ -1,13 +1,29 @@
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
-import http from "@/utils/api";
+import http, { hasAuthHint } from "@/utils/api";
 
 const AuthContext = createContext({ user: undefined, company: null, loading: true });
 
+function isPublicEntryRoute() {
+  if (typeof window === "undefined") return false;
+  const p = window.location.pathname || "/";
+  return (
+    p === "/" ||
+    p === "/login" ||
+    p === "/register" ||
+    p === "/forgot-password" ||
+    p === "/reset-password" ||
+    p === "/verify-email" ||
+    p.startsWith("/candidate/invitation")
+  );
+}
+
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(undefined); // undefined = still checking
+  const skipInitialMe = isPublicEntryRoute() && !hasAuthHint();
+  const [user, setUser] = useState(() => (skipInitialMe ? null : undefined)); // undefined = still checking
   const [company, setCompany] = useState(null);
 
   useEffect(() => {
+    if (skipInitialMe) return;
     http
       .get("/auth/me")
       .then(({ data }) => {
@@ -15,7 +31,7 @@ export function AuthProvider({ children }) {
         setCompany(data.company);
       })
       .catch(() => setUser(null));
-  }, []);
+  }, [skipInitialMe]);
 
   const value = useMemo(
     () => ({ user, company, setUser, setCompany, loading: user === undefined }),

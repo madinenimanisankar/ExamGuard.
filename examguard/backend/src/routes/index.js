@@ -12,6 +12,7 @@ const agent = require('../controllers/agentController');
 const remoteAccess = require('../controllers/remoteAccessController');
 const results = require('../controllers/resultController');
 const admin = require('../controllers/adminController');
+const intelligence = require('../controllers/intelligenceController');
 const eventQueue = require('../services/eventQueue');
 const securityBus = require('../services/securityBus');
 const redis = require('../services/redisClient');
@@ -118,6 +119,7 @@ router.get('/security/sessions/:sessionId/events', requireAuth, requireHr, secur
 router.get('/security/sessions/:sessionId/media', requireAuth, requireHr, security.sessionMedia);
 router.post('/security/sessions/:sessionId/warn', requireAuth, requireHr, security.warnSession);
 router.post('/security/sessions/:sessionId/terminate', requireAuth, requireHr, security.terminateSession);
+router.post('/security/sessions/:sessionId/extend', requireAuth, requireHr, security.extendSession);
 
 // ---- Results ----
 router.get('/results/exams/:examId', requireAuth, requireHr, scopedExam, results.forExam);
@@ -133,6 +135,8 @@ router.get('/attempts/session/:id/stream', requireAuth, requireRole('candidate')
 router.get('/attempts/session/:id/agent-status', requireAuth, requireRole('candidate'), attempts.agentStatus);
 router.post('/attempts/session/:id/agent-token', requireAuth, requireRole('candidate'), attempts.agentToken);
 router.put('/attempts/session/:id/answers', requireAuth, requireRole('candidate'), attempts.saveAnswer);
+router.post('/attempts/session/:id/sync-offline', requireAuth, requireRole('candidate'), attempts.syncOffline);
+router.post('/attempts/session/:id/adaptive-next', requireAuth, requireRole('candidate'), attempts.adaptiveNext);
 router.post('/attempts/session/:id/run-code', requireAuth, requireRole('candidate'), eventLimiter, attempts.runCode);
 router.post('/attempts/session/:id/media/presign', requireAuth, requireRole('candidate'), attempts.presignMedia);
 router.post('/attempts/session/:id/media', requireAuth, requireRole('candidate'), attempts.saveMedia);
@@ -155,6 +159,33 @@ router.get('/admin/security/remote-access/summary', requireAuth, requireRole('ad
 router.get('/admin/security/remote-access/export', requireAuth, requireRole('admin', 'hr'), remoteAccess.exportCsv);
 router.get('/admin/security/remote-access/:incidentId', requireAuth, requireRole('admin', 'hr'), remoteAccess.detail);
 router.patch('/admin/security/remote-access/:incidentId/review', requireAuth, requireRole('admin', 'hr'), remoteAccess.review);
+
+// ---- Layer A Browser Extension Ingestion ----
+router.post('/security/extension/events', requireAuth, requireRole('candidate'), eventLimiter, intelligence.extensionEvents);
+router.post('/security/extension/heartbeat', requireAuth, requireRole('candidate'), intelligence.extensionHeartbeat);
+
+// ---- ExamGuard 2.0: AI Investigation Copilot, Digital Forensics, Collusion & Skill Intelligence ----
+router.get('/intelligence/investigations', requireAuth, requireRole('hr', 'admin'), intelligence.listInvestigations);
+router.post('/intelligence/sessions/:sessionId/investigate', requireAuth, requireRole('hr', 'admin'), intelligence.investigateSession);
+router.patch('/intelligence/investigations/:id/review', requireAuth, requireRole('hr', 'admin'), intelligence.reviewInvestigation);
+
+router.get('/forensics/sessions/:sessionId', requireAuth, requireRole('hr', 'admin'), intelligence.sessionForensics);
+router.get('/forensics/sessions/:sessionId/export', requireAuth, requireRole('hr', 'admin'), intelligence.exportForensics);
+router.patch('/forensics/sessions/:sessionId/outcome', requireAuth, requireRole('hr'), intelligence.recordForensicOutcome);
+
+router.post('/intelligence/exams/:examId/collusion/analyze', requireAuth, requireHr, intelligence.analyzeCollusion);
+router.get('/intelligence/exams/:examId/collusion', requireAuth, requireHr, intelligence.listCollusions);
+router.patch('/intelligence/collusions/:id/review', requireAuth, requireHr, intelligence.reviewCollusion);
+router.post('/intelligence/code-similarity', requireAuth, requireHr, intelligence.compareCodePair);
+
+router.get('/intelligence/sessions/:sessionId/skills', requireAuth, requireHr, intelligence.sessionSkillReport);
+router.get('/intelligence/exams/:examId/skills', requireAuth, requireHr, intelligence.examSkillSummary);
+
+// ---- Enterprise Organisation Management ----
+router.get('/company/enterprise', requireAuth, requireHr, intelligence.orgOverview);
+router.post('/company/groups', requireAuth, requireHr, intelligence.createCandidateGroup);
+router.post('/company/templates', requireAuth, requireHr, intelligence.saveExamTemplate);
+router.post('/company/hr-members', requireAuth, requireHr, intelligence.inviteHrMember);
 
 // ---- Platform admin ----
 router.get('/admin/overview', requireAuth, requireRole('admin'), admin.overview);

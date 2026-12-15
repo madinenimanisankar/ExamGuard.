@@ -13,5 +13,6 @@ const registrationSchema = new Schema(
 );
 
 registrationSchema.index({ examId: 1, candidateId: 1 }, { unique: true });
+registrationSchema.index({ candidateId: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Registration', registrationSchema);

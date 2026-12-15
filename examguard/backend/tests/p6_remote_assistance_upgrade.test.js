@@ -47,14 +47,24 @@ describe('Phase 6-11 Remote Assistance Detection, Risk Engine, Replay Protection
     const interruptionAlone = remoteRisk.computeRemoteAssistanceScore({
       monitoringInterruptions: 1,
     });
-    expect(interruptionAlone.score).toBe(15);
+    expect(interruptionAlone.score).toBe(0);
+    expect(interruptionAlone.monitoringIntegrityIssue).toBe(true);
     expect(interruptionAlone.level).toBe('low');
 
     const runningOnly = remoteRisk.computeRemoteAssistanceScore({
       findings: [{ appId: 'parsec', processName: 'parsecd.exe', check: 'os_process' }],
     });
-    expect(runningOnly.score).toBe(22);
-    expect(runningOnly.level).toBe('moderate');
+    expect(runningOnly.score).toBe(15);
+    expect(runningOnly.level).toBe('low');
+
+    const sitePlusRunning = remoteRisk.computeRemoteAssistanceScore({
+      findings: [
+        { appId: 'chrome_remote_desktop', check: 'browser_extension_domain' },
+        { appId: 'anydesk', check: 'os_process' },
+      ],
+    });
+    expect(sitePlusRunning.score).toBe(35);
+    expect(sitePlusRunning.level).toBe('moderate');
 
     const confirmedAndRenamed = remoteRisk.computeRemoteAssistanceScore({
       findings: [
@@ -184,5 +194,56 @@ describe('Phase 6-11 Remote Assistance Detection, Risk Engine, Replay Protection
     expect(incidentMock.review.status).toBe('escalated');
     expect(incidentMock.review.history).toHaveLength(1);
     expect(incidentMock.review.history[0].byEmail).toBe('hr@comp.com');
+  });
+
+  test('proctor can extend active or reopen interrupted sessions via /api/security/sessions/:id/extend', async () => {
+    const hrToken = signAccessToken({ _id: 'hr1', role: 'hr', tokenVersion: 0 });
+    jest.spyOn(User, 'findById').mockReturnValue({
+      select: () => ({ lean: async () => ({ _id: 'hr1', email: 'hr@comp.com', role: 'hr', companyId: 'comp-1', tokenVersion: 0 }) }),
+    });
+    const sessionDoc = {
+      _id: 'sess-ext-1',
+      examId: 'exam-ext-1',
+      status: 'expired',
+      endsAt: new Date(Date.now() - 60000),
+      submittedAt: null,
+      riskScore: 10,
+      peakRiskScore: 10,
+      alertsCount: 0,
+      save: jest.fn().mockResolvedValue(true),
+    };
+    jest.spyOn(ExamSession, 'findById').mockResolvedValue(sessionDoc);
+    jest.spyOn(Exam, 'findOne').mockReturnValue({
+      select: () => ({ lean: async () => ({ _id: 'exam-ext-1', companyId: 'comp-1', title: 'Campus Exam' }) }),
+    });
+    jest.spyOn(AuditLog, 'create').mockResolvedValue({});
+
+    const res = await request(app)
+      .post('/api/security/sessions/sess-ext-1/extend')
+      .set('Authorization', `Bearer ${hrToken}`)
+      .send({ extraMinutes: 15, reopen: true, reason: 'Campus power outage' });
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('active');
+    expect(res.body.extraMinutes).toBe(15);
+    expect(sessionDoc.status).toBe('active');
+    expect(sessionDoc.endsAt.getTime()).toBeGreaterThan(Date.now() + 14 * 60000);
+  });
+
+  test('shuffles questions deterministically within sections and preserves original option indices', () => {
+    const { orderQuestionsAndOptionsForSession } = require('../src/controllers/attemptController');
+    const qs = [
+      { id: 'q1', section: 0, type: 'mcq', options: ['A', 'B', 'C', 'D'] },
+      { id: 'q2', section: 0, type: 'mcq', options: ['1', '2', '3', '4'] },
+      { id: 'q3', section: 0, type: 'descriptive' },
+      { id: 'q4', section: 1, type: 'mcq', options: ['X', 'Y', 'Z'] },
+    ];
+    const runA = orderQuestionsAndOptionsForSession(qs, 'sess-100');
+    const runA2 = orderQuestionsAndOptionsForSession(qs, 'sess-100');
+    expect(runA.map((x) => x.id)).toEqual(runA2.map((x) => x.id));
+    expect(runA[3].section).toBe(1);
+    expect(runA[3].id).toBe('q4');
+    const mcq = runA.find((x) => x.id === 'q1');
+    expect([...mcq.optionOrder].sort()).toEqual([0, 1, 2, 3]);
+    expect(mcq.options).toEqual(['A', 'B', 'C', 'D']);
   });
 });

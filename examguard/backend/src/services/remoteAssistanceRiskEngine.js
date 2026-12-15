@@ -16,17 +16,17 @@ const DEFAULT_REMOTE_THRESHOLDS = {
 };
 
 const SIGNAL_WEIGHTS = {
-  process_running: 22,
-  renamed_masquerade: 28,
-  service_running: 12,
-  network_listening: 14,
-  network_established: 26,
-  virtual_display: 18,
-  window_visible: 18,
+  remote_site_access: 10,
+  process_running: 15,
+  renamed_masquerade: 25,
+  service_running: 10,
+  network_listening: 12,
+  network_established: 15,
+  virtual_display: 15,
+  window_visible: 15,
   confirmed_remote_session: 35,
-  multiple_remote_indicators: 15,
-  monitoring_interrupted: 15,
-  corroborating_exam_anomaly: 15,
+  multiple_remote_indicators: 10,
+  corroborating_exam_anomaly: 10,
 };
 
 const CORROBORATING_EVENT_TYPES = [
@@ -64,6 +64,7 @@ function computeRemoteAssistanceScore({
   const hasProcess = activeFindings.some((f) =>
     ['os_process', 'prohibited_list', 'pe_metadata_masquerade', 'masqueraded_system_name'].includes(f.check)
   );
+  const hasRemoteSite = activeFindings.some((f) => f.check === 'browser_extension_domain');
   const hasMasquerade = activeFindings.some((f) =>
     ['pe_metadata_masquerade', 'masqueraded_system_name'].includes(f.check)
   );
@@ -93,6 +94,7 @@ function computeRemoteAssistanceScore({
     contributingEvidence.push(`${label} (+${w})`);
   };
 
+  if (hasRemoteSite) addSignal('remote_site_access', 'Remote desktop web domain accessed during examination');
   if (hasProcess) addSignal('process_running', 'Remote assistance process running');
   if (hasMasquerade) addSignal('renamed_masquerade', 'Renamed or system-masqueraded binary indicator');
   if (hasService) addSignal('service_running', 'Remote assistance background service active');
@@ -104,12 +106,14 @@ function computeRemoteAssistanceScore({
   if (distinctApps.size >= 2) {
     addSignal('multiple_remote_indicators', `${distinctApps.size} distinct remote-access applications detected`);
   }
-  if (monitoringInterruptions > 0) {
-    addSignal('monitoring_interrupted', `Agent monitoring interruption recorded (${monitoringInterruptions})`);
+  const monitoringIntegrityIssue = monitoringInterruptions > 0;
+  if (monitoringIntegrityIssue) {
+    // Monitoring interruptions raise an integrity record rather than inflating cheating risk points.
+    contributingEvidence.push(`Monitoring integrity notice: ${monitoringInterruptions} agent interruption(s) recorded (+0 cheating points)`);
   }
 
   // Face absence or tab switch ALONE never generates remote-assistance risk.
-  // It adds a bounded corroboration bonus only when independent remote-access/interruption signals exist.
+  // It adds a bounded corroboration bonus only when independent remote-access signals exist.
   const hasAnyRemoteSignal = rawScore > 0;
   if (hasAnyRemoteSignal && Array.isArray(corroboratingEvents) && corroboratingEvents.length > 0) {
     const types = [...new Set(corroboratingEvents.map((e) => e.type))].slice(0, 4).join(', ');
@@ -122,8 +126,8 @@ function computeRemoteAssistanceScore({
   let confidence = 0.25;
   if (hasConfirmedSession) confidence = 0.97;
   else if (hasMasquerade || (hasProcess && (hasEstablishedNetwork || hasVirtualDisplay))) confidence = 0.9;
-  else if (hasProcess || hasWindowVisible || hasEstablishedNetwork) confidence = 0.78;
-  else if (monitoringInterruptions > 0) confidence = 0.55;
+  else if (hasProcess || hasWindowVisible || hasEstablishedNetwork || hasRemoteSite) confidence = 0.78;
+  else if (monitoringIntegrityIssue) confidence = 0.5;
 
   const explanation =
     contributingEvidence.length > 0
@@ -134,6 +138,7 @@ function computeRemoteAssistanceScore({
     score: newScore,
     level,
     confidence: Number(confidence.toFixed(2)),
+    monitoringIntegrityIssue,
     signalWeights: activeSignals,
     contributingEvidence,
     explanation,

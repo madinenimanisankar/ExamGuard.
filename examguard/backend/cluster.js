@@ -1,3 +1,6 @@
+if (!process.env.UV_THREADPOOL_SIZE) {
+  process.env.UV_THREADPOOL_SIZE = '16';
+}
 // Multi-worker Node Cluster entrypoint for vertical scaling across all CPU cores,
 // cross-worker IPC routing (SSE Pub/Sub + cache invalidation), and crash auto-recovery.
 const cluster = require('cluster');

@@ -43,6 +43,8 @@ const examSchema = new Schema(
     endAt: { type: Date, required: true },
     durationMinutes: { type: Number, required: true, min: 5, max: 600 },
     totalMarks: { type: Number, default: 0 },
+    adaptiveMode: { type: Boolean, default: false },
+    skillCriteria: { type: [String], default: [] },
     negativeMarking: {
       enabled: { type: Boolean, default: false },
       defaultNegative: { type: Number, default: 0, min: 0 },
@@ -89,6 +91,8 @@ const examSchema = new Schema(
 );
 
 examSchema.index({ companyId: 1, status: 1 });
+examSchema.index({ companyId: 1, createdAt: -1 });
+examSchema.index({ status: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Exam', examSchema);
 module.exports.QUESTION_TYPES = QUESTION_TYPES;

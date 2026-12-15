@@ -4,6 +4,7 @@ import Login from "@/pages/auth/Login";
 import RegisterCompany from "@/pages/auth/RegisterCompany";
 import AlertsConsole from "@/pages/hr/AlertsConsole";
 import AdminDashboard from "@/pages/admin/AdminDashboard";
+import HRIntelligenceHub from "@/components/HRIntelligenceHub";
 import ExamMonitor from "@/pages/hr/ExamMonitor";
 import ExamResults from "@/pages/hr/ExamResults";
 import ExamRunner from "@/pages/candidate/ExamRunner";
@@ -632,5 +633,83 @@ describe("ExamGuard Frontend Component & Auth Tests", () => {
     await waitFor(() => {
       expect(http.post).toHaveBeenCalledWith("/security/sessions/sess-live-1/warn", { message: "Keep your face centered" });
     });
+
+    expect(await screen.findByTestId("proctor-extend-box")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("proctor-extra-minutes"), { target: { value: "15" } });
+    fireEvent.click(screen.getByTestId("proctor-extend-button"));
+    await waitFor(() => {
+      expect(http.post).toHaveBeenCalledWith("/security/sessions/sess-live-1/extend", {
+        extraMinutes: 15,
+        reopen: false,
+        reason: undefined,
+      });
+    });
+  });
+
+  test("MediaMonitor flags virtual webcam labels such as OBS Virtual Camera", async () => {
+    const prevMediaDevices = navigator.mediaDevices;
+    const onEvent = jest.fn();
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: jest.fn().mockResolvedValue({
+          getVideoTracks: () => [{ readyState: "live", label: "OBS Virtual Camera", stop: jest.fn(), onended: null }],
+          getAudioTracks: () => [{ readyState: "live", label: "Built-in Microphone", stop: jest.fn(), onended: null }],
+          getTracks: () => [{ stop: jest.fn() }, { stop: jest.fn() }],
+        }),
+      },
+    });
+    try {
+      render(<MediaMonitor onEvent={onEvent} />);
+      fireEvent.click(screen.getByTestId("media-enable-button"));
+      expect(await screen.findByTestId("media-virtual-warning")).toHaveTextContent("OBS Virtual Camera");
+      expect(onEvent).toHaveBeenCalledWith(
+        "camera_obscured",
+        expect.objectContaining({ virtualDevice: true })
+      );
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: prevMediaDevices });
+    }
+  });
+
+  test("HRIntelligenceHub renders real ExamGuard 2.0 investigation, forensics & analytics tabs", async () => {
+    http.get.mockImplementation((url) => {
+      if (url === "/intelligence/investigations") return Promise.resolve({ data: { investigations: [] } });
+      return Promise.resolve({ data: {} });
+    });
+    http.post.mockImplementation((url) => {
+      if (url === "/intelligence/sessions/sess-real-1/investigate") {
+        return Promise.resolve({
+          data: {
+            investigation: {
+              _id: "inv-1",
+              sessionId: "sess-real-1",
+              providerUsed: "deterministic_copilot",
+              incidentTitle: "Possible Unauthorised Remote Assistance (Corroborated)",
+              confidence: 92,
+              aiAssessment: "Multiple independent OS and session signals suggest active remote assistance.",
+              confidenceExplanation: "Confidence 92/100 across 2 sources.",
+              observedFacts: ["RemoteGuard detected TightVNC"],
+              recommendedActions: ["Inspect Digital Forensics"],
+            },
+          },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    render(<HRIntelligenceHub exams={[{ _id: "ex-1", title: "Midterm" }]} />);
+    expect(await screen.findByTestId("hr-intelligence-hub")).toBeInTheDocument();
+    expect(screen.getByTestId("hub-tab-copilot")).toBeInTheDocument();
+    expect(screen.getByTestId("hub-tab-forensics")).toBeInTheDocument();
+    expect(screen.getByTestId("hub-tab-remoteguard")).toBeInTheDocument();
+    expect(screen.getByTestId("hub-tab-collusion")).toBeInTheDocument();
+    expect(screen.getByTestId("hub-tab-skills")).toBeInTheDocument();
+    expect(screen.getByTestId("hub-tab-org")).toBeInTheDocument();
+    expect(screen.queryByTestId("hub-tab-demo")).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId("copilot-session-input"), { target: { value: "sess-real-1" } });
+    fireEvent.click(screen.getByTestId("copilot-run-button"));
+    expect(await screen.findByTestId("copilot-detail")).toHaveTextContent("Possible Unauthorised Remote Assistance");
   });
 });

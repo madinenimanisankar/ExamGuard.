@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ExamGuard Companion</title>
+  <style>
+    body { font-family: system-ui, sans-serif; width: 290px; padding: 14px; margin: 0; color: #0f172a; }
+    h3 { margin: 0 0 6px; font-size: 14px; }
+    p { font-size: 12px; color: #475569; margin: 4px 0; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #e2e8f0; }
+    .active { background: #dcfce7; color: #166534; }
+  </style>
+</head>
+<body>
+  <h3>ExamGuard Layer A Monitor</h3>
+  <p>Status: <span id="status" class="pill">Idle (No active exam)</span></p>
+  <p id="privacy">Monitors remote-assistance domain navigation strictly while an exam is active, and stops automatically on submission.</p>
+  <script src="popup.js"></script>
+</body>
+</html>

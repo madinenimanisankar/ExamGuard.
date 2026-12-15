@@ -6,8 +6,31 @@
  *   node loadtest/load_test.js --url http://localhost:5000 --stage 1000 --concurrency 100
  *   node loadtest/load_test.js --url http://localhost:5000 --scenario full --stage 200 --concurrency 20 --email cand@example.com --password Pass@123
  */
+const fs = require('fs');
 const http = require('http');
 const https = require('https');
+
+function loadAccountsPool(filePath, fallbackEmail, fallbackPassword) {
+  if (!filePath) {
+    return fallbackEmail && fallbackPassword ? [{ email: fallbackEmail, password: fallbackPassword }] : [];
+  }
+  const raw = fs.readFileSync(filePath, 'utf8').trim();
+  if (!raw) return [];
+  if (raw.startsWith('[') || raw.startsWith('{')) {
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed) ? parsed : parsed.accounts || [];
+    return list.filter((a) => a?.email && a?.password);
+  }
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#') && !/^email\s*,/i.test(line))
+    .map((line) => {
+      const [email, ...rest] = line.split(',');
+      return { email: String(email || '').trim(), password: rest.join(',').trim() };
+    })
+    .filter((a) => a.email && a.password);
+}
 
 function parseArgs(argv) {
   const out = {
@@ -18,6 +41,7 @@ function parseArgs(argv) {
     scenario: 'http',
     email: process.env.LOADTEST_EMAIL || '',
     password: process.env.LOADTEST_PASSWORD || '',
+    accountsFile: process.env.LOADTEST_ACCOUNTS_FILE || '',
     submit: false,
     timeoutMs: 8000,
   };
@@ -30,6 +54,7 @@ function parseArgs(argv) {
     else if (a === '--scenario' && argv[i + 1]) out.scenario = argv[++i];
     else if (a === '--email' && argv[i + 1]) out.email = argv[++i];
     else if (a === '--password' && argv[i + 1]) out.password = argv[++i];
+    else if (a === '--accounts' && argv[i + 1]) out.accountsFile = argv[++i];
     else if (a === '--submit') out.submit = true;
     else if (a === '--timeout' && argv[i + 1]) out.timeoutMs = Math.max(500, parseInt(argv[++i], 10) || 8000);
     else if (a.startsWith('--users=')) out.users = Math.max(1, parseInt(a.split('=')[1], 10) || 100);
@@ -40,6 +65,7 @@ function parseArgs(argv) {
     else if (a.startsWith('--scenario=')) out.scenario = a.split('=')[1];
     else if (a.startsWith('--email=')) out.email = a.split('=')[1];
     else if (a.startsWith('--password=')) out.password = a.split('=')[1];
+    else if (a.startsWith('--accounts=')) out.accountsFile = a.split('=')[1];
   }
   out.concurrency = Math.min(out.concurrency, out.users);
   return out;
@@ -86,8 +112,9 @@ function makeRequest(targetUrl, agent, timeoutMs, { method = 'GET', headers = {}
 }
 
 async function runFullScenario(opts, agent) {
-  if (!opts.email || !opts.password) {
-    throw new Error('--scenario full requires --email and --password (or LOADTEST_EMAIL / LOADTEST_PASSWORD)');
+  const accounts = loadAccountsPool(opts.accountsFile, opts.email, opts.password);
+  if (accounts.length === 0) {
+    throw new Error('--scenario full requires --accounts <file> or --email + --password (or LOADTEST_* env vars)');
   }
   const latencies = [];
   const statusCounts = {};
@@ -100,10 +127,11 @@ async function runFullScenario(opts, agent) {
     while (true) {
       const idx = nextIdx++;
       if (idx >= opts.users) break;
+      const acct = accounts[idx % accounts.length];
       const flowStart = Date.now();
       const loginRes = await makeRequest(new URL('/api/auth/login', opts.url), agent, opts.timeoutMs, {
         method: 'POST',
-        body: { email: opts.email, password: opts.password },
+        body: { email: acct.email, password: acct.password },
       });
       if (!loginRes.ok) {
         statusCounts[`login_${loginRes.status}`] = (statusCounts[`login_${loginRes.status}`] || 0) + 1;

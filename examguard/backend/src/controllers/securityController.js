@@ -389,6 +389,53 @@ exports.terminateSession = asyncHandler(async (req, res) => {
   res.json({ ok: true, status: session.status, reason });
 });
 
+exports.extendSession = asyncHandler(async (req, res) => {
+  const session = await ExamSession.findById(req.params.sessionId);
+  if (!session) throw new HttpError(404, 'Session not found');
+  const exam = await Exam.findOne({ _id: session.examId, companyId: req.user.companyId }).select('_id companyId title').lean();
+  if (!exam) throw new HttpError(404, 'Session not found');
+
+  const extraMinutes = Math.min(120, Math.max(1, parseInt(req.body?.extraMinutes, 10) || 10));
+  const reopen = Boolean(req.body?.reopen);
+  const reason = String(req.body?.reason || 'Extra time granted by exam proctor').trim().slice(0, 300);
+
+  if (session.status !== 'active' && !reopen) {
+    throw new HttpError(409, 'Session is already closed; pass reopen=true to resume it with extra time');
+  }
+
+  const nowMs = Date.now();
+  const baseMs = Math.max(nowMs, new Date(session.endsAt).getTime());
+  session.endsAt = new Date(baseMs + extraMinutes * 60000);
+  if (session.status !== 'active' && reopen) {
+    session.status = 'active';
+    session.submittedAt = null;
+    session.terminatedByProctor = false;
+    session.terminationReason = '';
+  }
+  await session.save();
+  cache.del(`sess:${session._id}`);
+
+  securityBus.publishSession(session._id, {
+    type: 'session_extended',
+    endsAt: session.endsAt.toISOString(),
+    extraMinutes,
+    reopened: reopen,
+    reason,
+  });
+  securityBus.publish(exam.companyId, {
+    type: 'session_update',
+    examId: String(exam._id),
+    sessionId: String(session._id),
+    status: session.status,
+    endsAt: session.endsAt.toISOString(),
+    riskScore: session.riskScore,
+    peakRiskScore: session.peakRiskScore,
+    alertsCount: session.alertsCount,
+  });
+  logAuditAsync(req, 'security.session_extend', { targetType: 'session', targetId: session._id, meta: { examId: exam._id, extraMinutes, reopen, reason } });
+  res.json({ ok: true, status: session.status, endsAt: session.endsAt, extraMinutes, reopened: reopen });
+});
+
 // Real-time Server-Sent Events (SSE) stream for HR monitors and alerts consoles.
 exports.stream = (req, res) => {
   const examIdFilter = req.query.examId ? String(req.query.examId) : null;

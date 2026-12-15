@@ -10,18 +10,28 @@ import { ClipboardList, Timer, ShieldAlert, PlayCircle, CheckCircle2, AlertCircl
 const AGENT_HEALTH_URL = "http://127.0.0.1:47123/health";
 const AGENT_READINESS_URL = "http://127.0.0.1:47123/readiness";
 
+function compareSemver(a, b) {
+  const pa = String(a || "0.0.0").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || "0.0.0").split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i += 1) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0) ? 1 : -1;
+  }
+  return 0;
+}
+
 async function probeLocalAgentHealth() {
   const controller = new AbortController();
   const tid = setTimeout(() => controller.abort(), 2000);
   try {
     const res = await fetch(AGENT_HEALTH_URL, { signal: controller.signal, mode: "cors" });
     if (!res.ok) return { ok: false };
+    const health = await res.json().catch(() => ({}));
     let readiness = null;
     try {
       const r2 = await fetch(AGENT_READINESS_URL, { mode: "cors" });
       if (r2.ok) readiness = await r2.json();
     } catch { /* optional readiness */ }
-    return { ok: true, readiness };
+    return { ok: true, version: health?.version || "1.0.0", readiness };
   } catch {
     return { ok: false };
   } finally {
@@ -39,7 +49,7 @@ function PreExamChecks({ exam, reg, onReady }) {
   ]);
   const [running, setRunning] = useState(false);
   const agentRequired = Boolean(exam.monitoring?.agentRequired);
-  const { preferred: agentArtifact } = useAgentInstallerInfo(agentRequired);
+  const { info: agentInfo, preferred: agentArtifact } = useAgentInstallerInfo(agentRequired);
 
   const runChecks = useCallback(async () => {
     setRunning(true);
@@ -84,7 +94,14 @@ function PreExamChecks({ exam, reg, onReady }) {
       next[2] = { ...next[2], status: "checking" };
       setChecks([...next]);
       const probe = await probeLocalAgentHealth();
-      if (probe.ok && probe.readiness && probe.readiness.ready === false && probe.readiness.incompatibleApps?.length > 0) {
+      const minVer = agentInfo?.minAgentVersion || "1.0.0";
+      if (probe.ok && compareSemver(probe.version, minVer) < 0) {
+        next[2] = {
+          ...next[2],
+          status: "failed",
+          error: `Installed agent (v${probe.version}) is outdated; requires v${minVer}+. Download and run the updated installer below to auto-upgrade.`,
+        };
+      } else if (probe.ok && probe.readiness && probe.readiness.ready === false && probe.readiness.incompatibleApps?.length > 0) {
         const names = probe.readiness.incompatibleApps.map((a) => a.processName).slice(0, 3).join(", ");
         next[2] = {
           ...next[2],
@@ -111,7 +128,7 @@ function PreExamChecks({ exam, reg, onReady }) {
     }
     setChecks([...next]);
     setRunning(false);
-  }, [agentRequired, mediaRequired, exam.monitoring?.fullscreenRequired]);
+  }, [agentRequired, mediaRequired, exam.monitoring?.fullscreenRequired, agentInfo?.minAgentVersion]);
 
   useEffect(() => {
     runChecks();
@@ -124,14 +141,15 @@ function PreExamChecks({ exam, reg, onReady }) {
     }
     const timer = setInterval(async () => {
       const probe = await probeLocalAgentHealth();
-      if (probe.ok) {
+      const minVer = agentInfo?.minAgentVersion || "1.0.0";
+      if (probe.ok && compareSemver(probe.version, minVer) >= 0 && !(probe.readiness?.incompatibleApps?.length > 0)) {
         setChecks((prev) =>
           prev.map((c) => (c.id === "agent" ? { ...c, status: "passed", error: undefined } : c))
         );
       }
     }, 2500);
     return () => clearInterval(timer);
-  }, [agentRequired, agentStatus]);
+  }, [agentRequired, agentStatus, agentInfo?.minAgentVersion]);
 
   const iconForStatus = (status) => {
     if (status === "passed") return <CheckCircle2 className="h-5 w-5 text-emerald-600" />;

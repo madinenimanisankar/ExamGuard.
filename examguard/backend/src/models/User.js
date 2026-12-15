@@ -22,5 +22,9 @@ const userSchema = new Schema(
 );
 
 userSchema.index({ email: 1 }, { unique: true });
+userSchema.index({ companyId: 1, createdAt: -1 });
+userSchema.index({ role: 1, status: 1, createdAt: -1 });
+userSchema.index({ verificationTokenHash: 1 }, { sparse: true });
+userSchema.index({ resetTokenHash: 1 }, { sparse: true });
 
 module.exports = mongoose.model('User', userSchema);

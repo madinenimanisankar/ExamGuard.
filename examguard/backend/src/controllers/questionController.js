@@ -13,7 +13,10 @@ function validateQuestionPayload(type, body) {
   if (!Number.isFinite(m) || m < 1 || m > 100) throw new HttpError(400, 'Marks must be between 1 and 100');
   const neg = Number(negativeMarks || 0);
   if (neg < 0 || neg > m) throw new HttpError(400, 'Negative marks must be between 0 and the question marks');
-  const out = { type, text: String(text).trim(), marks: m, negativeMarks: neg, section: Number(section) || 0 };
+  const diff = ['easy', 'medium', 'hard'].includes(body?.difficulty) ? body.difficulty : 'medium';
+  const topic = String(body?.topic || 'General').trim().slice(0, 80) || 'General';
+  const skillTag = String(body?.skillTag || '').trim().slice(0, 80);
+  const out = { type, text: String(text).trim(), marks: m, negativeMarks: neg, section: Number(section) || 0, difficulty: diff, topic, skillTag };
 
   if (type === 'mcq' || type === 'aptitude') {
     const options = (body.options || []).map((o) => String(o || '').trim()).filter(Boolean);

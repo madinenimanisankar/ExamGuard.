@@ -20,6 +20,8 @@ const submissionSchema = new Schema(
       default: () => ({}),
     },
     status: { type: String, enum: ['saved', 'submitted', 'evaluated', 'pending_review'], default: 'saved' },
+    timeSpentSeconds: { type: Number, default: 0, min: 0 },
+    answeredAt: { type: Date, default: null },
     score: { type: Number, default: 0 },
     maxScore: { type: Number, default: 0 },
     autoFeedback: { type: String, default: '' },

@@ -16,4 +16,7 @@ const auditLogSchema = new Schema(
   { timestamps: false }
 );
 
+auditLogSchema.index({ actorId: 1, at: -1 });
+auditLogSchema.index({ action: 1, at: -1 });
+
 module.exports = mongoose.model('AuditLog', auditLogSchema);

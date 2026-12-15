@@ -12,8 +12,8 @@ const { APPLICATION_REGISTRY, getRegistrySummary } = require('../registry');
 const { SESSION_STAGES, parseQwinstaOutput, classifyRemoteSessionState } = require('../sessionDetector');
 const { NetworkDeltaTracker } = require('../networkMonitor');
 const { evaluateReadiness } = require('../managedMode');
-const { parseDeepLinkUri, parseArgs, shouldAutoSelfInstall } = require('../index');
-const { buildRegistryCommands } = require('../setup-windows');
+const { AGENT_VERSION, parseDeepLinkUri, parseArgs, isAllowedBridgeOrigin, shouldAutoSelfInstall } = require('../index');
+const { buildRegistryCommands, stopRunningInstallAgent } = require('../setup-windows');
 
 describe('ExamGuard Companion Agent OS Scanners', () => {
   it('detects Parsec and TightVNC from Windows tasklist CSV output', () => {
@@ -282,5 +282,17 @@ describe('ExamGuard Companion Agent OS Scanners', () => {
     });
     assert.equal(readiness.ready, false);
     assert.equal(readiness.incompatibleApps.length, 1);
+  });
+
+  it('restricts localhost CORS bridge origins and validates agent upgrade metadata', () => {
+    assert.equal(AGENT_VERSION, '2.0.0');
+    assert.equal(isAllowedBridgeOrigin('http://localhost:3000'), true);
+    assert.equal(isAllowedBridgeOrigin('http://127.0.0.1:47123'), true);
+    assert.equal(isAllowedBridgeOrigin('https://examguard-beta.vercel.app'), true);
+    assert.equal(isAllowedBridgeOrigin('https://examguard-pr42.vercel.app'), true);
+    assert.equal(isAllowedBridgeOrigin('https://evil.example.com'), false);
+    assert.equal(isAllowedBridgeOrigin('https://unrelated-app.vercel.app'), false);
+    assert.equal(isAllowedBridgeOrigin('https://custom-exam.org', 'https://custom-exam.org/api'), true);
+    assert.equal(stopRunningInstallAgent({ installDir: 'C:\\Temp', platform: 'linux' }), false);
   });
 });

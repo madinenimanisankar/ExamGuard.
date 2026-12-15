@@ -1,9 +1,13 @@
+if (!process.env.UV_THREADPOOL_SIZE) {
+  process.env.UV_THREADPOOL_SIZE = '16';
+}
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
 const rateLimit = require('express-rate-limit');
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 const zlib = require('zlib');
 const env = require('./src/config/env');
 const connectDB = require('./src/config/db');
@@ -12,9 +16,10 @@ const eventQueue = require('./src/services/eventQueue');
 const sessionSweeper = require('./src/services/sessionSweeper');
 const s3Cleanup = require('./src/services/s3Cleanup');
 const redis = require('./src/services/redisClient');
+const { requestTiming } = require('./src/middleware/perf');
 const { notFound, errorHandler } = require('./src/middleware/error');
 
-// Lightweight gzip response compression (skips SSE streams and tiny payloads).
+// Lightweight fast gzip response compression (Z_BEST_SPEED=1 cuts CPU cost on small Node hosts).
 function gzipMiddleware(req, res, next) {
   const accept = req.headers['accept-encoding'] || '';
   if (!accept.includes('gzip') || req.path.endsWith('/stream')) return next();
@@ -26,7 +31,7 @@ function gzipMiddleware(req, res, next) {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       return res.send(raw);
     }
-    zlib.gzip(raw, (err, compressed) => {
+    zlib.gzip(raw, { level: zlib.constants.Z_BEST_SPEED }, (err, compressed) => {
       if (err || res.headersSent) return origJson(body);
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Content-Encoding', 'gzip');
@@ -73,6 +78,7 @@ function buildCorsOrigin() {
 function createApp() {
   const app = express();
   app.set('trust proxy', 1);
+  app.use(requestTiming);
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(cors({ origin: buildCorsOrigin(), credentials: true }));
   app.use(gzipMiddleware);
@@ -85,7 +91,13 @@ function createApp() {
   app.use(
     rateLimit({
       windowMs: 15 * 60 * 1000,
-      limit: parseInt(process.env.GLOBAL_RATE_LIMIT || '20000', 10),
+      limit: parseInt(process.env.GLOBAL_RATE_LIMIT || '50000', 10),
+      keyGenerator: (req) => {
+        const bearer = req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7) : '';
+        const token = req.cookies?.access_token || bearer;
+        if (token) return `tok:${crypto.createHash('sha256').update(token).digest('hex').slice(0, 16)}`;
+        return req.ip;
+      },
       skip: (req) => req.path === '/api/health' || req.path === '/api/ready',
       standardHeaders: true,
       legacyHeaders: false,

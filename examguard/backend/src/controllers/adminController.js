@@ -19,19 +19,46 @@ const { HttpError, asyncHandler, logAudit, logAuditAsync } = require('../utils/h
 const SAFE_USER_SELECT = '-passwordHash -verificationTokenHash -resetTokenHash';
 
 exports.overview = asyncHandler(async (req, res) => {
-  const [companies, pendingCompanies, suspendedCompanies, users, exams, publishedExams, sessions, activeSessions, alerts, openAlerts] = await Promise.all([
-    Company.countDocuments({}),
-    Company.countDocuments({ status: 'pending' }),
-    Company.countDocuments({ status: 'suspended' }),
+  const cached = cache.get('admin:overview');
+  if (cached) return res.json(cached);
+
+  const [companyAgg, users, examAgg, sessionAgg, alertAgg] = await Promise.all([
+    Company.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
     User.countDocuments({}),
-    Exam.countDocuments({}),
-    Exam.countDocuments({ status: 'published' }),
-    ExamSession.countDocuments({}),
-    ExamSession.countDocuments({ status: 'active' }),
-    SecurityAlert.countDocuments({}),
-    SecurityAlert.countDocuments({ status: { $in: ['new', 'under_review'] } }),
+    Exam.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
+    ExamSession.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
+    SecurityAlert.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
   ]);
-  res.json({ companies, pendingCompanies, suspendedCompanies, users, exams, publishedExams, sessions, activeSessions, alerts, openAlerts });
+
+  const toMap = (rows) => {
+    let total = 0;
+    const m = {};
+    for (const r of rows || []) {
+      m[r._id] = r.n;
+      total += r.n;
+    }
+    return { total, m };
+  };
+
+  const comp = toMap(companyAgg);
+  const ex = toMap(examAgg);
+  const sess = toMap(sessionAgg);
+  const al = toMap(alertAgg);
+
+  const payload = {
+    companies: comp.total,
+    pendingCompanies: comp.m.pending || 0,
+    suspendedCompanies: comp.m.suspended || 0,
+    users,
+    exams: ex.total,
+    publishedExams: ex.m.published || 0,
+    sessions: sess.total,
+    activeSessions: sess.m.active || 0,
+    alerts: al.total,
+    openAlerts: (al.m.new || 0) + (al.m.under_review || 0),
+  };
+  cache.set('admin:overview', payload, 8000);
+  res.json(payload);
 });
 
 exports.companies = asyncHandler(async (req, res) => {
@@ -79,6 +106,7 @@ exports.verifyCompany = asyncHandler(async (req, res) => {
   await company.save();
   cache.del(`company:${company._id}`);
   cache.del(`exams:company:${company._id}`);
+  cache.del('admin:overview');
   const owner = await User.findById(company.ownerUserId);
   if (status === 'verified' && owner) await mailer.sendCompanyVerifiedEmail(company, owner);
   await logAudit(req, 'admin.company.status', { targetType: 'company', targetId: company._id, meta: { status } });

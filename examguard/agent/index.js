@@ -402,10 +402,50 @@ async function forwardPairToRunningAgent({ token, apiUrl }) {
   return data;
 }
 
+function isAllowedBridgeOrigin(origin, pairedApiUrl = '') {
+  if (!origin) return true;
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {
+    return true;
+  }
+  if (parsed.protocol === 'https:' && /^examguard[a-z0-9-]*\.vercel\.app$/i.test(host)) {
+    return true;
+  }
+  const extra = String(process.env.AGENT_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (extra.some((allowed) => origin.toLowerCase() === allowed || host === allowed.replace(/^https?:\/\//, '').split('/')[0])) {
+    return true;
+  }
+  if (pairedApiUrl) {
+    try {
+      const apiOrigin = new URL(pairedApiUrl).origin.toLowerCase();
+      if (origin.toLowerCase() === apiOrigin) return true;
+    } catch { /* ignore */ }
+  }
+  return false;
+}
+
 function startBridgeServer(onBusy) {
   const srv = http.createServer((req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
-    res.setHeader('Vary', 'Origin');
+    const reqOrigin = req.headers.origin || '';
+    const originAllowed = isAllowedBridgeOrigin(reqOrigin, state.apiUrl);
+    if (reqOrigin && !originAllowed) {
+      res.writeHead(403, { 'Content-Type': 'application/json', Vary: 'Origin' });
+      res.end(JSON.stringify({ error: 'Origin not allowed by ExamGuard Companion Agent' }));
+      return;
+    }
+    if (reqOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     res.setHeader('Access-Control-Allow-Private-Network', 'true');
@@ -479,6 +519,23 @@ function startBridgeServer(onBusy) {
       state.connected = false;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/shutdown') {
+      // Only permit direct local CLI / upgrade callers (no browser Origin header)
+      if (reqOrigin) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Browser pages cannot shut down the agent' }));
+        return;
+      }
+      stopLoops();
+      markCleanShutdown();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, shuttingDown: true }));
+      setTimeout(() => {
+        try { srv.close(); } catch { /* ignore */ }
+        process.exit(0);
+      }, 100);
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -573,6 +630,7 @@ module.exports = {
   AGENT_VERSION,
   parseArgs,
   parseDeepLinkUri,
+  isAllowedBridgeOrigin,
   shouldAutoSelfInstall,
   enqueueOfflinePayload,
   pairSession,

@@ -67,6 +67,10 @@ function validateExamPayload(body) {
     negativeMarking: { enabled: negEnabled, defaultNegative: Math.round(negVal * 100) / 100 },
     sections: cleanSections,
     resultVisibility: vis,
+    adaptiveMode: Boolean(body?.adaptiveMode),
+    skillCriteria: Array.isArray(body?.skillCriteria)
+      ? body.skillCriteria.map((s) => String(s || '').trim().slice(0, 60)).filter(Boolean).slice(0, 20)
+      : [],
   };
 }
 

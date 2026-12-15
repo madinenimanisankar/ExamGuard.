@@ -39,6 +39,52 @@ function buildRegistryCommands({ agentDir, exePath, nodePath }) {
   };
 }
 
+function stopRunningInstallAgent({
+  installDir,
+  agentPort = parseInt(process.env.AGENT_PORT || '47123', 10),
+  currentPid = process.pid,
+  platform = process.platform,
+  logger = console,
+}) {
+  if (platform !== 'win32') return false;
+  const normalizedDir = path.resolve(installDir).replace(/'/g, "''");
+  const script = [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `try { Invoke-WebRequest -Uri 'http://127.0.0.1:${agentPort}/shutdown' -Method Post -TimeoutSec 1 -UseBasicParsing | Out-Null } catch {}`,
+    'Start-Sleep -Milliseconds 250',
+    `$procs = Get-CimInstance Win32_Process -Filter "Name='examguard-agent.exe'" | Where-Object { $_.ProcessId -ne ${Number(currentPid)} -and ($_.ExecutablePath -like '${normalizedDir}*' -or -not $_.ExecutablePath) }`,
+    'foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force }',
+    'Start-Sleep -Milliseconds 350',
+  ].join('; ');
+  try {
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      stdio: 'pipe',
+      timeout: 5000,
+      windowsHide: true,
+    });
+    return true;
+  } catch (err) {
+    logger.warn?.(`[setup] Previous agent shutdown check returned non-zero: ${err.message}`);
+    return false;
+  }
+}
+
+function copyBinaryWithRetry(src, dst, retries = 5, delayMs = 250) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < retries; attempt += 1) {
+    try {
+      fs.copyFileSync(src, dst);
+      return { copied: true, upgraded: attempt > 0 };
+    } catch (err) {
+      lastErr = err;
+      // Busy-wait briefly between retries because Windows releases EXE file locks asynchronously after Stop-Process.
+      const until = Date.now() + delayMs;
+      while (Date.now() < until) { /* spin wait */ }
+    }
+  }
+  return { copied: false, error: lastErr };
+}
+
 function installWindowsAt({
   installDir,
   exeSourcePath,
@@ -57,14 +103,14 @@ function installWindowsAt({
     const src = path.resolve(exeSourcePath);
     const dst = path.resolve(exePath);
     if (src.toLowerCase() !== dst.toLowerCase()) {
-      try {
-        fs.copyFileSync(src, dst);
-      } catch (err) {
-        // If destination is locked by an existing running instance, fall back cleanly to source path.
+      stopRunningInstallAgent({ installDir, logger });
+      const copyRes = copyBinaryWithRetry(src, dst, 6, 300);
+      if (!copyRes.copied) {
         if (fs.existsSync(dst)) {
-          exePath = dst;
+          logger.warn?.(`[setup] Could not overwrite locked binary at ${dst}; running from ${src}`);
+          exePath = src;
         } else {
-          logger.warn?.(`[setup] Could not copy binary to ${dst}: ${err.message}`);
+          logger.warn?.(`[setup] Could not copy binary to ${dst}: ${copyRes.error?.message}`);
           exePath = src;
         }
       }
@@ -116,4 +162,10 @@ if (require.main === module) {
   installWindows();
 }
 
-module.exports = { defaultWindowsInstallDir, buildRegistryCommands, installWindowsAt, installWindows };
+module.exports = {
+  defaultWindowsInstallDir,
+  buildRegistryCommands,
+  stopRunningInstallAgent,
+  installWindowsAt,
+  installWindows,
+};

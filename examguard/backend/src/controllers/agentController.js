@@ -105,7 +105,8 @@ exports.installerInfo = asyncHandler(async (_req, res) => {
     platforms[key] = publicInfo;
   }
   res.json({
-    agentVersion: '1.0.0',
+    agentVersion: RECOMMENDED_AGENT_VERSION,
+    minAgentVersion: MIN_AGENT_VERSION,
     platforms,
     anyAvailable: Object.values(platforms).some((p) => p.available),
   });

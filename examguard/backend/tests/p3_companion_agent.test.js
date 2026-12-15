@@ -159,6 +159,8 @@ describe('Desktop Companion Agent Authentication & Remote Desktop Telemetry', ()
 
       const populatedInfo = await request(app).get('/api/agent/installer-info');
       expect(populatedInfo.status).toBe(200);
+      expect(populatedInfo.body.agentVersion).toBe('2.0.0');
+      expect(typeof populatedInfo.body.minAgentVersion).toBe('string');
       expect(populatedInfo.body.anyAvailable).toBe(true);
       expect(populatedInfo.body.platforms.win.available).toBe(true);
       expect(populatedInfo.body.platforms.win.filename).toBe('examguard-agent.exe');

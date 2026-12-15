@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const ExamSession = require('../models/ExamSession');
 const Exam = require('../models/Exam');
 const Question = require('../models/Question');
@@ -88,6 +89,37 @@ async function checkClientLock(req, exam, session, incomingId) {
       })
       .catch(() => {});
   }
+}
+
+function hashOrderKey(seed) {
+  return crypto.createHash('sha256').update(String(seed)).digest('hex');
+}
+
+function orderQuestionsAndOptionsForSession(questions, sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid || !Array.isArray(questions) || questions.length === 0) return questions;
+
+  // Deterministic per-candidate shuffle within each section so section timing remains valid
+  // while neighboring students never share question or A/B/C/D option order.
+  const ordered = [...questions].sort((a, b) => {
+    const secA = Number(a.section || 0);
+    const secB = Number(b.section || 0);
+    if (secA !== secB) return secA - secB;
+    const ka = hashOrderKey(`${sid}:${a.id}`);
+    const kb = hashOrderKey(`${sid}:${b.id}`);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+
+  return ordered.map((q) => {
+    if ((q.type === 'mcq' || q.type === 'aptitude') && Array.isArray(q.options) && q.options.length > 1) {
+      const optionOrder = q.options
+        .map((_, idx) => ({ idx, k: hashOrderKey(`${sid}:${q.id}:${idx}`) }))
+        .sort((x, y) => (x.k < y.k ? -1 : x.k > y.k ? 1 : 0))
+        .map((x) => x.idx);
+      return { ...q, optionOrder };
+    }
+    return q;
+  });
 }
 
 function sanitizeQuestion(q) {
@@ -205,7 +237,7 @@ exports.start = asyncHandler(async (req, res) => {
         managedMode: exam.monitoring?.managedMode || { enabled: false, kioskRequired: false, approvedApps: [] },
       },
     },
-    questions,
+    questions: orderQuestionsAndOptionsForSession(questions, session._id),
     answers,
   });
 });
@@ -217,13 +249,12 @@ exports.getSession = asyncHandler(async (req, res) => {
     session.status = 'expired';
     await session.save();
   }
-  const [exam, rawQuestions, subs] = await Promise.all([
-    Exam.findById(session.examId).lean(),
-    Question.find({ examId: session.examId }).sort({ order: 1 }).lean(),
+  const [{ exam, questions: sanitizedQuestions }, subs] = await Promise.all([
+    loadExamAndQuestionsCached(session.examId),
     Submission.find({ sessionId: session._id }).select('questionId answer').lean(),
   ]);
   await checkClientLock(req, exam, session, extractClientLockId(req));
-  const questions = rawQuestions.map(sanitizeQuestion);
+  const questions = sanitizedQuestions;
   const answers = Object.fromEntries(subs.map((s) => [String(s.questionId), { selected: s.answer?.selected ?? null, code: s.answer?.code || '', language: s.answer?.language || '', text: s.answer?.text || '' }]));
   const sectionEndsAt = computeSectionDeadline(exam, session);
   const agentState = await resolveAgentState(exam, session, now);
@@ -252,7 +283,7 @@ exports.getSession = asyncHandler(async (req, res) => {
         managedMode: exam.monitoring?.managedMode || { enabled: false, kioskRequired: false, approvedApps: [] },
       },
     },
-    questions,
+    questions: orderQuestionsAndOptionsForSession(questions, session._id),
     answers,
   });
 });
@@ -307,15 +338,105 @@ exports.saveAnswer = asyncHandler(async (req, res) => {
     language: evaluator.SUPPORTED_LANGUAGES.includes(answer?.language) ? answer.language : 'javascript',
     text: String(answer?.text || '').slice(0, 20000),
   };
+  const timeDelta = Math.min(300, Math.max(0, parseInt(req.body?.timeSpentDelta || '0', 10) || 0));
   await Promise.all([
     Submission.findOneAndUpdate(
       { sessionId: session._id, questionId: q._id },
-      { $set: { answer: clean, status: 'saved', maxScore: q.marks, candidateId: req.user._id, examId: session.examId } },
+      {
+        $set: { answer: clean, status: 'saved', maxScore: q.marks, candidateId: req.user._id, examId: session.examId, answeredAt: now },
+        ...(timeDelta > 0 ? { $inc: { timeSpentSeconds: timeDelta } } : {}),
+      },
       { upsert: true }
     ),
     ExamSession.updateOne({ _id: session._id }, { $set: { lastActivityAt: now } }),
   ]);
   res.json({ saved: true, serverNow: now });
+});
+
+exports.syncOffline = asyncHandler(async (req, res) => {
+  const session = await loadOwnSession(req);
+  const now = new Date();
+  if (session.status !== 'active' || session.endsAt < now) {
+    throw new HttpError(409, 'Examination deadline passed; buffered offline answers cannot modify closed sessions');
+  }
+  const { idempotencyKey, items } = req.body || {};
+  const cleanKey = idempotencyKey ? String(idempotencyKey).slice(0, 100) : '';
+  if (cleanKey && Array.isArray(session.seenSyncKeys) && session.seenSyncKeys.includes(cleanKey)) {
+    return res.json({ synced: 0, duplicate: true, serverNow: now });
+  }
+  if (!Array.isArray(items) || items.length === 0) {
+    return res.json({ synced: 0, duplicate: false, serverNow: now });
+  }
+
+  const questions = await Question.find({ examId: session.examId }).select('_id marks section').lean();
+  const qMap = new Map(questions.map((q) => [String(q._id), q]));
+  const ops = [];
+  for (const item of items.slice(0, 50)) {
+    const q = qMap.get(String(item?.questionId || ''));
+    if (!q) continue;
+    const ans = item.answer || {};
+    const clean = {
+      selected: ans.selected == null ? null : Number(ans.selected),
+      code: String(ans.code || '').slice(0, 50000),
+      language: evaluator.SUPPORTED_LANGUAGES.includes(ans.language) ? ans.language : 'javascript',
+      text: String(ans.text || '').slice(0, 20000),
+    };
+    const delta = Math.min(600, Math.max(0, parseInt(item.timeSpentDelta || '0', 10) || 0));
+    ops.push(
+      Submission.findOneAndUpdate(
+        { sessionId: session._id, questionId: q._id },
+        {
+          $set: { answer: clean, status: 'saved', maxScore: q.marks, candidateId: req.user._id, examId: session.examId, answeredAt: now },
+          ...(delta > 0 ? { $inc: { timeSpentSeconds: delta } } : {}),
+        },
+        { upsert: true }
+      )
+    );
+  }
+  await Promise.all(ops);
+  const nextKeys = cleanKey ? [...(session.seenSyncKeys || []), cleanKey].slice(-100) : (session.seenSyncKeys || []);
+  await ExamSession.updateOne(
+    { _id: session._id },
+    { $set: { lastActivityAt: now, seenSyncKeys: nextKeys } }
+  );
+  res.json({ synced: ops.length, duplicate: false, serverNow: now });
+});
+
+exports.adaptiveNext = asyncHandler(async (req, res) => {
+  const session = await loadOwnSession(req);
+  const now = new Date();
+  if (session.status !== 'active' || session.endsAt < now) {
+    throw new HttpError(409, 'This exam session is no longer active');
+  }
+  const [exam, questions, subs] = await Promise.all([
+    Exam.findById(session.examId).select('_id adaptiveMode sections').lean(),
+    Question.find({ examId: session.examId }).sort({ order: 1 }).lean(),
+    Submission.find({ sessionId: session._id }).select('questionId answer').lean(),
+  ]);
+  const subMap = new Map(subs.map((s) => [String(s.questionId), s]));
+
+  // Compute running accuracy on answered MCQ/aptitude questions to pick next difficulty tier
+  let checked = 0;
+  let correct = 0;
+  for (const q of questions) {
+    const s = subMap.get(String(q._id));
+    if (s && (q.type === 'mcq' || q.type === 'aptitude') && s.answer?.selected != null) {
+      checked += 1;
+      if (Number(s.answer.selected) === Number(q.correctIndex)) correct += 1;
+    }
+  }
+  const accuracy = checked > 0 ? correct / checked : 0.5;
+  const targetDiff = !exam?.adaptiveMode ? null : accuracy >= 0.75 ? 'hard' : accuracy >= 0.4 ? 'medium' : 'easy';
+
+  const unanswered = questions.filter((q) => !subMap.has(String(q._id)));
+  const preferred = targetDiff ? unanswered.find((q) => (q.difficulty || 'medium') === targetDiff) : null;
+  const nextQ = preferred || unanswered[0] || null;
+  res.json({
+    adaptiveMode: Boolean(exam?.adaptiveMode),
+    recommendedDifficulty: targetDiff,
+    nextQuestionId: nextQ ? String(nextQ._id) : null,
+    remainingCount: unanswered.length,
+  });
 });
 
 exports.nextSection = asyncHandler(async (req, res) => {
@@ -579,3 +700,5 @@ exports.myResult = asyncHandler(async (req, res) => {
     },
   });
 });
+
+exports.orderQuestionsAndOptionsForSession = orderQuestionsAndOptionsForSession;

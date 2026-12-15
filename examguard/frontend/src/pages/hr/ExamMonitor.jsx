@@ -46,6 +46,8 @@ export default function ExamMonitor() {
   const [timelineLoading, setTimelineLoading] = useState(false);
   const [warnText, setWarnText] = useState("");
   const [terminateReason, setTerminateReason] = useState("");
+  const [extraMinutes, setExtraMinutes] = useState(10);
+  const [extendReason, setExtendReason] = useState("");
   const [interveneBusy, setInterveneBusy] = useState(false);
 
   const loadSessions = useCallback(() => {
@@ -226,6 +228,28 @@ export default function ExamMonitor() {
       toast.success("Candidate session terminated and submitted");
       setTimelineSession((prev) => (prev ? { ...prev, status: "submitted" } : null));
       setTerminateReason("");
+      loadSessions();
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setInterveneBusy(false);
+    }
+  };
+
+  const grantExtraTime = async ({ reopen = false } = {}) => {
+    if (!timelineSession || interveneBusy) return;
+    const sid = timelineSession.id || timelineSession._id;
+    const mins = Math.min(120, Math.max(1, parseInt(extraMinutes, 10) || 10));
+    setInterveneBusy(true);
+    try {
+      const { data } = await http.post(`/security/sessions/${sid}/extend`, {
+        extraMinutes: mins,
+        reopen,
+        reason: extendReason.trim() || undefined,
+      });
+      toast.success(reopen ? `Session reopened with +${mins} minutes` : `Added +${mins} extra minutes`);
+      setTimelineSession((prev) => (prev ? { ...prev, status: data.status || "active", endsAt: data.endsAt || prev.endsAt } : null));
+      setExtendReason("");
       loadSessions();
     } catch (e) {
       toast.error(apiError(e));
@@ -417,6 +441,42 @@ export default function ExamMonitor() {
                     />
                     <Button size="sm" variant="destructive" onClick={terminateActiveSession} disabled={interveneBusy} data-testid="proctor-terminate-button" className="gap-1.5">
                       <OctagonX className="h-3.5 w-3.5" /> Force-submit / Terminate
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {timelineSession && (
+                <div className="rounded-xl border border-slate-200 bg-muted/30 p-3.5 space-y-2" data-testid="proctor-extend-box">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-foreground">
+                    {timelineSession.status === "active" ? "Grant Extra Time" : "Reopen Interrupted Session & Grant Extra Time"}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      max={120}
+                      value={extraMinutes}
+                      onChange={(e) => setExtraMinutes(e.target.value)}
+                      className="w-20 rounded-lg border bg-background px-2.5 py-1.5 text-xs"
+                      data-testid="proctor-extra-minutes"
+                    />
+                    <span className="text-xs text-muted-foreground">min</span>
+                    <input
+                      value={extendReason}
+                      onChange={(e) => setExtendReason(e.target.value)}
+                      placeholder="Reason (e.g. campus power/network outage)…"
+                      className="flex-1 rounded-lg border bg-background px-2.5 py-1.5 text-xs"
+                      data-testid="proctor-extend-reason"
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={interveneBusy}
+                      data-testid="proctor-extend-button"
+                      onClick={() => grantExtraTime({ reopen: timelineSession.status !== "active" })}
+                    >
+                      {timelineSession.status === "active" ? "Add Time" : "Reopen + Add Time"}
                     </Button>
                   </div>
                 </div>

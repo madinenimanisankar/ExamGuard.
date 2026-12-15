@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "ExamGuard Layer A Companion",
+  "version": "2.0.0",
+  "description": "Monitors configured remote-access web portals strictly during active ExamGuard exam sessions.",
+  "permissions": ["tabs", "storage", "alarms"],
+  "host_permissions": [
+    "http://localhost/*",
+    "https://examguard-beta.vercel.app/*",
+    "https://*.onrender.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ExamGuard Extension Monitor"
+  }
+}

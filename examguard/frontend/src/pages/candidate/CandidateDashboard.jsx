@@ -14,7 +14,7 @@ export default function CandidateDashboard() {
   const [result, setResult] = useState(null);
 
   const load = useCallback(() => {
-    cachedGet("/attempts/my", { force: true })
+    cachedGet("/attempts/my", { ttlMs: 10000 })
       .then(({ data }) => setRegistrations(data.registrations))
       .catch((e) => toast.error(apiError(e)));
   }, []);

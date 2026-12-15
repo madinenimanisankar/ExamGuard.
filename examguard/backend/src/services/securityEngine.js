@@ -1,6 +1,7 @@
 // Layer C of the monitoring design: server-side security-event processing and
 // the rule-based behavioral analysis engine (Layer B inputs arrive as events).
 // Every alert is explainable: reasons[] records each contributing signal.
+const crypto = require('crypto');
 const SecurityEvent = require('../models/SecurityEvent');
 const SecurityAlert = require('../models/SecurityAlert');
 const ExamSession = require('../models/ExamSession');
@@ -36,6 +37,7 @@ const EVENT_TYPES = {
   network_offline: 'Network connection interrupted',
   prohibited_app: 'Prohibited application indicator',
   remote_desktop: 'Remote desktop application indicator',
+  remote_site_access: 'Remote desktop web domain accessed during examination',
   screen_share: 'Screen sharing application indicator',
   heartbeat: 'Session heartbeat',
 };
@@ -67,6 +69,7 @@ const EVENT_CATEGORIES = {
   network_offline: 'connectivity',
   prohibited_app: 'os_process',
   remote_desktop: 'os_process',
+  remote_site_access: 'browser_extension',
   screen_share: 'os_process',
 };
 
@@ -98,6 +101,7 @@ const DEFAULT_WEIGHTS = {
   network_offline: 0,
   prohibited_app: 70,
   remote_desktop: 80,
+  remote_site_access: 25,
   screen_share: 60,
 };
 const DEFAULT_THRESHOLDS = { medium: 40, high: 70, critical: 90 };
@@ -191,7 +195,12 @@ async function computeAndPersistRisk({ exam, session, recent, latestAt, fallback
 
   const peakRiskScore = Math.max(session.peakRiskScore || 0, session.riskScore || 0, score);
   const update = {
-    $set: { riskScore: score, peakRiskScore, lastActivityAt: latestAt },
+    $set: {
+      riskScore: score,
+      peakRiskScore,
+      lastActivityAt: latestAt,
+      ...(session.lastEventHash ? { lastEventHash: session.lastEventHash, forensicSeq: session.forensicSeq || 0 } : {}),
+    },
     ...(newAlertCreated ? { $inc: { alertsCount: 1 } } : {}),
   };
   await ExamSession.updateOne({ _id: session._id }, update);
@@ -225,22 +234,68 @@ async function recomputeSessionRisk({ exam, session, latestAt }) {
   return computeAndPersistRisk({ exam, session, recent, latestAt });
 }
 
+function computeForensicEventHash({ prevHash, sessionId, chainSeq, type, source, serverReceivedAt, meta }) {
+  const canonicalMeta = JSON.stringify(meta || {}, Object.keys(meta || {}).sort());
+  const payload = `${prevHash}|${sessionId}|${chainSeq}|${type}|${source}|${new Date(serverReceivedAt).toISOString()}|${canonicalMeta}`;
+  return crypto.createHash('sha256').update(payload).digest('hex');
+}
+
 async function processSecurityBatch({ exam, session, items }) {
   if (!items || !items.length) return { events: [], riskScore: session.riskScore || 0, level: 'low', alert: null };
 
   const latestAt = items.reduce((m, it) => (it.occurredAt > m ? it.occurredAt : m), items[0].occurredAt);
   const nonHeartbeats = items.filter((it) => it.type !== 'heartbeat');
 
-  const docs = items.map((it) => ({
-    examId: exam._id,
-    sessionId: session._id,
-    candidateId: session.candidateId,
-    type: it.type,
-    source: it.source,
-    occurredAt: it.occurredAt,
-    meta: it.meta || {},
-    processedAt: new Date(),
-  }));
+  let prevHash = session.lastEventHash || 'GENESIS';
+  let seq = Number(session.forensicSeq || 0);
+  const serverNow = new Date();
+
+  const docs = items.map((it) => {
+    if (it.type === 'heartbeat') {
+      return {
+        examId: exam._id,
+        sessionId: session._id,
+        candidateId: session.candidateId,
+        type: it.type,
+        source: it.source,
+        detectionMethod: it.meta?.check || it.source,
+        occurredAt: it.occurredAt,
+        serverReceivedAt: serverNow,
+        meta: it.meta || {},
+        processedAt: serverNow,
+      };
+    }
+    seq += 1;
+    const eventHash = computeForensicEventHash({
+      prevHash,
+      sessionId: String(session._id),
+      chainSeq: seq,
+      type: it.type,
+      source: it.source,
+      serverReceivedAt: serverNow,
+      meta: it.meta || {},
+    });
+    const doc = {
+      examId: exam._id,
+      sessionId: session._id,
+      candidateId: session.candidateId,
+      type: it.type,
+      source: it.source,
+      detectionMethod: it.meta?.check || it.source,
+      occurredAt: it.occurredAt,
+      serverReceivedAt: serverNow,
+      chainSeq: seq,
+      prevHash,
+      eventHash,
+      meta: it.meta || {},
+      processedAt: serverNow,
+    };
+    prevHash = eventHash;
+    return doc;
+  });
+
+  session.lastEventHash = prevHash;
+  session.forensicSeq = seq;
 
   if (nonHeartbeats.length === 0) {
     await Promise.all([

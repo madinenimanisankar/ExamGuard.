@@ -48,6 +48,39 @@ function getOrCreateClientLockId(examId) {
   }
 }
 
+function readLocalDraft(sessionId) {
+  if (!sessionId) return null;
+  try {
+    const raw = localStorage.getItem(`eg_draft_${sessionId}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalDraft(sessionId, answersMap, dirtySet) {
+  if (!sessionId) return;
+  try {
+    const dirtyIds = [...(dirtySet || [])];
+    if (dirtyIds.length === 0) {
+      localStorage.removeItem(`eg_draft_${sessionId}`);
+      return;
+    }
+    const unsaved = {};
+    for (const qid of dirtyIds) {
+      if (answersMap?.[qid]) unsaved[qid] = answersMap[qid];
+    }
+    localStorage.setItem(`eg_draft_${sessionId}`, JSON.stringify({ updatedAt: Date.now(), unsaved }));
+  } catch { /* ignore storage quota errors */ }
+}
+
+function clearLocalDraft(sessionId) {
+  if (!sessionId) return;
+  try {
+    localStorage.removeItem(`eg_draft_${sessionId}`);
+  } catch { /* ignore */ }
+}
+
 const QuestionPalette = memo(function QuestionPalette({ questions, answers, current, onSelect, answeredCount, activeSection, hasSectionTimers }) {
   return (
     <aside className="rounded-xl border bg-card p-4" data-testid="runner-palette">
@@ -170,6 +203,7 @@ export default function ExamRunner() {
     const promises = ids.map((qid) => {
       const p = http
         .put(`/attempts/session/${session.id}/answers`, { questionId: qid, answer: answersRef.current[qid] }, { headers: clientHeaders })
+        .then(() => writeLocalDraft(session.id, answersRef.current, dirtyRef.current))
         .catch(() => dirtyRef.current.add(qid))
         .finally(() => inflightSavesRef.current.delete(p));
       inflightSavesRef.current.add(p);
@@ -190,10 +224,17 @@ export default function ExamRunner() {
         const firstInSec = data.questions.findIndex((q) => (q.section || 0) === secIdx);
         if (firstInSec >= 0) setCurrent(firstInSec);
       }
-      if (data.answers) {
-        answersRef.current = data.answers;
-        setAnswers(data.answers);
+      const mergedAnswers = { ...(data.answers || {}) };
+      const localDraft = readLocalDraft(data.session.id);
+      if (localDraft?.unsaved && typeof localDraft.unsaved === "object") {
+        for (const [qid, draftVal] of Object.entries(localDraft.unsaved)) {
+          mergedAnswers[qid] = draftVal;
+          dirtyRef.current.add(qid);
+        }
+        toast.info("Restored unsaved local answers after refresh/disconnect.");
       }
+      answersRef.current = mergedAnswers;
+      setAnswers(mergedAnswers);
       offsetRef.current = Date.now() - new Date(data.serverNow).getTime();
       setRemaining(new Date(data.session.endsAt).getTime() - (Date.now() - offsetRef.current));
       if (data.session.sectionEndsAt) {
@@ -226,6 +267,7 @@ export default function ExamRunner() {
         new Promise((resolve) => setTimeout(resolve, 3500)),
       ]);
       const { data } = await http.post(`/attempts/session/${session.id}/submit`, {}, { headers: clientHeaders });
+      clearLocalDraft(session.id);
       setConfirmOpen(false);
       navigate("/candidate/submitted", { state: { summary: data.summary, examTitle: exam?.title } });
     } catch (e) {
@@ -335,6 +377,16 @@ export default function ExamRunner() {
       }
       navigate("/candidate/submitted", { state: { summary: { questions: questions.length, pendingReview: 0 }, examTitle: exam?.title, terminatedReason: reason } });
     });
+    es.addEventListener("session_extended", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (d.endsAt) {
+          setSession((prev) => (prev ? { ...prev, endsAt: d.endsAt, status: "active" } : prev));
+          setRemaining(new Date(d.endsAt).getTime() - (Date.now() - offsetRef.current));
+        }
+        toast.success(`Proctor granted +${d.extraMinutes || 10} extra minutes`);
+      } catch { /* ignore */ }
+    });
     return () => es.close();
   }, [session, navigate, questions.length, exam?.title]);
 
@@ -389,24 +441,58 @@ export default function ExamRunner() {
         if (!inFs) report("fullscreen_exit", undefined, { immediate: true });
       }
     };
-    const onCopy = () => report("copy_attempt");
+    const onCopy = (e) => {
+      if (!e.target?.closest?.(".code-editor-wrapper")) e.preventDefault?.();
+      report("copy_attempt");
+    };
     const onPaste = (e) => {
       const textLen = e.clipboardData?.getData("text")?.length || 0;
-      report("paste_attempt", { length: textLen });
+      const isDesc = e.target?.dataset?.questionType === "descriptive";
+      if (isDesc) {
+        e.preventDefault?.();
+        toast.warning("External pasting is disabled for descriptive answers.");
+      }
+      report("paste_attempt", { length: textLen, blocked: isDesc });
     };
-    const onCut = () => report("cut_attempt");
-    const onContext = () => report("right_click");
+    const onCut = (e) => {
+      if (!e.target?.closest?.(".code-editor-wrapper")) e.preventDefault?.();
+      report("cut_attempt");
+    };
+    const onContext = (e) => {
+      e.preventDefault?.();
+      report("right_click");
+    };
     const onKeyDown = (e) => {
       const mod = e.ctrlKey || e.metaKey;
       const key = String(e.key || "").toLowerCase();
       if (e.key === "F12" || (mod && e.shiftKey && ["i", "j", "c"].includes(key))) {
+        e.preventDefault?.();
         report("shortcut_attempt", { key: e.key });
       } else if (e.key === "PrintScreen") {
+        e.preventDefault?.();
         report("shortcut_attempt", { key: "PrintScreen" });
       }
     };
     const onOffline = () => { setOffline(true); report("network_offline"); };
-    const onOnline = () => { setOffline(false); flushDirty(); flushEventQueue(); };
+    const onOnline = async () => {
+      setOffline(false);
+      const ids = [...dirtyRef.current];
+      if (ids.length > 0 && session?.id) {
+        try {
+          const items = ids.map((qid) => ({ questionId: qid, answer: answersRef.current[qid] || {} }));
+          const idempotencyKey = `sync-${session.id}-${Date.now()}`;
+          await http.post(`/attempts/session/${session.id}/sync-offline`, { idempotencyKey, items }, { headers: clientHeaders });
+          ids.forEach((qid) => dirtyRef.current.delete(qid));
+          writeLocalDraft(session.id, answersRef.current, dirtyRef.current);
+          toast.success("Offline answers synced to server");
+        } catch {
+          flushDirty();
+        }
+      } else {
+        flushDirty();
+      }
+      flushEventQueue();
+    };
     const onPageHide = () => {
       flushDirty();
       flushEventQueue();
@@ -431,9 +517,14 @@ export default function ExamRunner() {
       };
     }
 
-    if (typeof window.screen?.isExtended === "boolean" && window.screen.isExtended) {
-      report("multi_monitor", { detail: "screen.isExtended=true" });
-    }
+    const checkExtendedScreen = () => {
+      if (typeof window.screen?.isExtended === "boolean" && window.screen.isExtended) {
+        report("multi_monitor", { detail: "screen.isExtended=true" });
+      }
+    };
+    checkExtendedScreen();
+    window.screen?.addEventListener?.("change", checkExtendedScreen);
+    const screenPoll = setInterval(checkExtendedScreen, 15000);
 
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("blur", onBlur);
@@ -449,9 +540,10 @@ export default function ExamRunner() {
     window.addEventListener("beforeunload", onBeforeUnload);
 
     return () => {
-      clearInterval(tick); clearInterval(save); clearInterval(beat);
+      clearInterval(tick); clearInterval(save); clearInterval(beat); clearInterval(screenPoll);
       if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
       if (bc) bc.close();
+      window.screen?.removeEventListener?.("change", checkExtendedScreen);
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("fullscreenchange", onFs);
@@ -465,7 +557,7 @@ export default function ExamRunner() {
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
-  }, [session, exam, sectionEndsAt, currentSection, report, flushDirty, flushEventQueue, submit, advanceSection]);
+  }, [session, exam, sectionEndsAt, currentSection, report, flushDirty, flushEventQueue, submit, advanceSection, clientHeaders]);
 
   const enterFullscreen = async () => {
     setFsError("");
@@ -489,8 +581,9 @@ export default function ExamRunner() {
     const next = { ...answersRef.current, [qid]: nextAns };
     answersRef.current = next;
     dirtyRef.current.add(qid);
+    writeLocalDraft(session?.id, next, dirtyRef.current);
     setAnswers(next);
-  }, [questions]);
+  }, [questions, session?.id]);
 
   const changeCodingLanguage = useCallback((question, newLang) => {
     if (!question) return;
@@ -749,15 +842,18 @@ export default function ExamRunner() {
 
           {(q.type === "mcq" || q.type === "aptitude") && (
             <div className="mt-6 space-y-2" data-testid="runner-mcq-options">
-              {q.options.map((opt, i) => (
+              {(Array.isArray(q.optionOrder) && q.optionOrder.length === q.options.length
+                ? q.optionOrder
+                : q.options.map((_, idx) => idx)
+              ).map((origIdx, displayIdx) => (
                 <button
-                  key={i}
-                  data-testid={`runner-option-${i}`}
-                  onClick={() => setAnswer(q.id, { selected: i })}
-                  className={`flex w-full items-center gap-3 rounded-lg border p-3 text-left text-sm transition-colors ${answers[q.id]?.selected === i ? "border-primary bg-primary/5 font-medium" : "hover:bg-accent"}`}
+                  key={origIdx}
+                  data-testid={`runner-option-${origIdx}`}
+                  onClick={() => setAnswer(q.id, { selected: origIdx })}
+                  className={`flex w-full items-center gap-3 rounded-lg border p-3 text-left text-sm transition-colors ${answers[q.id]?.selected === origIdx ? "border-primary bg-primary/5 font-medium" : "hover:bg-accent"}`}
                 >
-                  <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-xs ${answers[q.id]?.selected === i ? "border-primary bg-primary text-primary-foreground" : ""}`}>{String.fromCharCode(65 + i)}</span>
-                  {opt}
+                  <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-xs ${answers[q.id]?.selected === origIdx ? "border-primary bg-primary text-primary-foreground" : ""}`}>{String.fromCharCode(65 + displayIdx)}</span>
+                  {q.options[origIdx]}
                 </button>
               ))}
             </div>
@@ -929,6 +1025,7 @@ export default function ExamRunner() {
           {q.type === "descriptive" && (
             <textarea
               rows={10}
+              data-question-type="descriptive"
               data-testid="runner-descriptive-input"
               className="mt-6 w-full rounded-lg border bg-card p-4 text-sm outline-none focus:ring-2 ring-primary"
               placeholder="Type your answer here…"

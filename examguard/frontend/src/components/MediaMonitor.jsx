@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 
 const EVENT_COOLDOWN_MS = 10000;
 const SNAPSHOT_INTERVAL_MS = 25000;
+const VIRTUAL_DEVICE_RE = /obs\s*virtual|manycam|snap\s*camera|splitcam|youcam|camtwist|epoccam|droidcam|iriun|xsplit|vb-?audio|virtual\s*cable|voicemeeter/i;
 
 function blobToDataUrl(blob) {
   return new Promise((resolve, reject) => {
@@ -26,6 +27,7 @@ export default function MediaMonitor({ sessionId, onEvent, required = false, onS
   const [cvMode, setCvMode] = useState("initializing"); // faceapi_ready | native_face_detector | heuristic_only
   const [faceState, setFaceState] = useState("checking"); // ok | missing | multiple | obscured | away | checking
   const [nudge, setNudge] = useState("");
+  const [virtualWarn, setVirtualWarn] = useState("");
   const [savedCount, setSavedCount] = useState(0);
   const [error, setError] = useState("");
   const videoRef = useRef(null);
@@ -159,6 +161,17 @@ export default function MediaMonitor({ sessionId, onEvent, required = false, onS
       setCamOk(videoLive);
       setMicOk(audioLive);
       setConsent("granted");
+
+      const virtualLabels = [...stream.getVideoTracks(), ...stream.getAudioTracks()]
+        .map((t) => String(t.label || "").trim())
+        .filter((lbl) => lbl && VIRTUAL_DEVICE_RE.test(lbl));
+      if (virtualLabels.length > 0) {
+        const joined = [...new Set(virtualLabels)].join(", ");
+        setVirtualWarn(`Virtual camera/audio flagged: ${joined}`);
+        onEvent?.("camera_obscured", { detail: `Virtual media device detected (${joined})`, virtualDevice: true });
+      } else {
+        setVirtualWarn("");
+      }
 
       const AC = window.AudioContext || window.webkitAudioContext;
       if (AC && stream.getAudioTracks().length > 0 && !audioCtxRef.current) {
@@ -513,6 +526,11 @@ export default function MediaMonitor({ sessionId, onEvent, required = false, onS
         {nudge && (
           <span className="rounded bg-amber-100 px-2 py-0.5 font-medium text-amber-800" data-testid="media-gentle-nudge">
             {nudge}
+          </span>
+        )}
+        {virtualWarn && (
+          <span className="rounded bg-red-100 px-2 py-0.5 font-medium text-red-800" data-testid="media-virtual-warning">
+            {virtualWarn}
           </span>
         )}
       </div>

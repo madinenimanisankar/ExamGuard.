@@ -22,7 +22,7 @@ async function companySummary(id) {
   if (cached !== undefined) return cached;
   const c = await Company.findById(id).select('_id name status').lean();
   const summary = c ? { id: c._id, name: c.name, status: c.status } : null;
-  return cache.set(key, summary, 15000);
+  return cache.set(key, summary, 60000);
 }
 
 const IP_EMAIL_LIMIT = 5;
@@ -96,11 +96,12 @@ exports.registerCompany = asyncHandler(async (req, res) => {
   await user.save();
 
   const sent = await mailer.sendVerificationEmail(user, rawToken, baseUrl(req));
-  setAuthCookies(res, user);
+  const { accessToken } = setAuthCookies(res, user);
   await logAudit(req, 'auth.company.register', { targetType: 'company', targetId: company._id });
   res.status(201).json({
     user: publicUser(user),
     company: await companySummary(company._id),
+    accessToken,
     verifyEmailSent: sent.ok,
     ...(sent.reason === 'console' ? { debugVerifyUrl: `${env.appBaseUrl}/verify-email?token=${rawToken}` } : {}),
   });
@@ -166,9 +167,9 @@ exports.candidateRegister = asyncHandler(async (req, res) => {
   invitation.acceptedByUserId = user._id;
   await invitation.save();
   const exam = await Exam.findById(invitation.examId);
-  setAuthCookies(res, user);
+  const { accessToken } = setAuthCookies(res, user);
   await logAudit(req, 'auth.candidate.register', { targetType: 'exam', targetId: invitation.examId });
-  res.status(201).json({ user: publicUser(user), exam: exam ? { id: exam._id, title: exam.title } : null });
+  res.status(201).json({ user: publicUser(user), exam: exam ? { id: exam._id, title: exam.title } : null, accessToken });
 });
 
 exports.acceptInvitation = asyncHandler(async (req, res) => {
@@ -198,11 +199,24 @@ exports.login = asyncHandler(async (req, res) => {
   const { email, password } = req.body || {};
   if (!isEmail(email) || !password) throw new HttpError(400, 'Email and password are required');
   const normalizedEmail = String(email).toLowerCase().trim();
-  const [hadFailedAttempt, user] = await Promise.all([
-    checkLock(req, normalizedEmail),
-    User.findOne({ email: normalizedEmail }).select('+passwordHash').lean(),
-  ]);
-  if (!user || !(await bcrypt.compare(String(password), user.passwordHash))) {
+  const measure = (name, fn) => (req.perf ? req.perf.measure(name, fn) : fn());
+
+  const [hadFailedAttempt, user] = await measure('db_login', () =>
+    Promise.all([
+      checkLock(req, normalizedEmail),
+      User.findOne({ email: normalizedEmail })
+        .select('_id name email role status companyId emailVerified tokenVersion passwordHash')
+        .lean(),
+    ])
+  );
+
+  // Overlap company lookup with bcrypt verification for HR/admin accounts so zero extra DB wait occurs after bcrypt.
+  const companyPromise = user?.companyId ? companySummary(user.companyId).catch(() => null) : Promise.resolve(null);
+  const passwordValid = user
+    ? await measure('bcrypt', () => bcrypt.compare(String(password), user.passwordHash))
+    : false;
+
+  if (!user || !passwordValid) {
     await registerFailedAttempt(req, normalizedEmail);
     throw new HttpError(401, 'Invalid email or password');
   }
@@ -213,11 +227,13 @@ exports.login = asyncHandler(async (req, res) => {
     LoginAttempt.deleteMany({ identifier: { $in: [`${req.ip}:${normalizedEmail}`, `email:${normalizedEmail}`] } }).catch(() => {});
   }
   const { passwordHash: _ph, ...safeUser } = user;
-  cache.set(`user:${user._id}`, safeUser, 10000);
-  const company = await companySummary(user.companyId);
-  setAuthCookies(res, safeUser);
+  cache.set(`user:${user._id}`, safeUser, 30000);
+  const company = await companyPromise;
+  const tJwt0 = process.hrtime.bigint();
+  const { accessToken } = setAuthCookies(res, safeUser);
+  req.perf?.mark('jwt', Number(process.hrtime.bigint() - tJwt0) / 1e6);
   logAuditAsync(req, 'auth.login', { targetType: 'user', targetId: user._id });
-  res.json({ user: publicUser(safeUser), company });
+  res.json({ user: publicUser(safeUser), company, accessToken });
 });
 
 exports.refresh = asyncHandler(async (req, res) => {
@@ -243,8 +259,8 @@ exports.refresh = asyncHandler(async (req, res) => {
     throw new HttpError(401, 'Session has been revoked. Please log in again.');
   }
   cache.set(`user:${user._id}`, user, 10000);
-  setAuthCookies(res, user);
-  res.json({ user: publicUser(user), company: await companySummary(user.companyId) });
+  const { accessToken } = setAuthCookies(res, user);
+  res.json({ user: publicUser(user), company: await companySummary(user.companyId), accessToken });
 });
 
 const jwt = require('jsonwebtoken');

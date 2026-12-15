@@ -1,0 +1,504 @@
+import { useCallback, useEffect, useState } from "react";
+import { toast } from "sonner";
+import http, { apiError, BACKEND_URL } from "@/utils/api";
+import RemoteAssistancePanel from "@/components/RemoteAssistancePanel";
+import { Button } from "@/components/ui/button";
+import {
+  Brain,
+  FileSearch,
+  ShieldCheck,
+  Users,
+  Award,
+  Building2,
+  Download,
+  CheckCircle2,
+  AlertTriangle,
+  Loader2,
+  RefreshCw,
+} from "lucide-react";
+
+const OUTCOME_OPTIONS = [
+  { value: "confirmed_violation", label: "Confirmed policy violation" },
+  { value: "inconclusive", label: "Inconclusive" },
+  { value: "false_positive", label: "False positive" },
+  { value: "technical_issue", label: "Technical issue" },
+  { value: "requires_further_investigation", label: "Requires further investigation" },
+];
+
+export default function HRIntelligenceHub({ exams = [] }) {
+  const [section, setSection] = useState("copilot");
+  const [selectedExamId, setSelectedExamId] = useState(() => exams[0]?._id || "");
+  const [investigations, setInvestigations] = useState([]);
+  const [activeInv, setActiveInv] = useState(null);
+  const [forensicSessionId, setForensicSessionId] = useState("");
+  const [forensics, setForensics] = useState(null);
+  const [forensicOutcome, setForensicOutcome] = useState("requires_further_investigation");
+  const [forensicNote, setForensicNote] = useState("");
+  const [collusions, setCollusions] = useState([]);
+  const [skillsData, setSkillsData] = useState(null);
+  const [orgData, setOrgData] = useState(null);
+  const [groupForm, setGroupForm] = useState({ name: "", emails: "" });
+  const [tplForm, setTplForm] = useState({ name: "", durationMinutes: 45, adaptiveMode: true });
+  const [hrForm, setHrForm] = useState({ name: "", email: "", password: "" });
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!selectedExamId && exams.length > 0) setSelectedExamId(exams[0]._id);
+  }, [exams, selectedExamId]);
+
+  const loadInvestigations = useCallback(async () => {
+    try {
+      const { data } = await http.get("/intelligence/investigations");
+      setInvestigations(data.investigations || []);
+    } catch (e) {
+      toast.error(apiError(e));
+    }
+  }, []);
+
+  const loadForensics = useCallback(async (sid) => {
+    if (!sid) return;
+    setBusy(true);
+    try {
+      const { data } = await http.get(`/forensics/sessions/${sid}`);
+      setForensics(data);
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const loadCollusions = useCallback(async (eid) => {
+    if (!eid) return;
+    try {
+      const { data } = await http.get(`/intelligence/exams/${eid}/collusion`);
+      setCollusions(data.collusions || []);
+    } catch (e) {
+      toast.error(apiError(e));
+    }
+  }, []);
+
+  const loadSkills = useCallback(async (eid) => {
+    if (!eid) return;
+    setBusy(true);
+    try {
+      const { data } = await http.get(`/intelligence/exams/${eid}/skills`);
+      setSkillsData(data);
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const loadOrg = useCallback(async () => {
+    try {
+      const { data } = await http.get("/company/enterprise");
+      setOrgData(data);
+    } catch (e) {
+      toast.error(apiError(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (section === "copilot") loadInvestigations();
+    if (section === "collusion" && selectedExamId) loadCollusions(selectedExamId);
+    if (section === "skills" && selectedExamId) loadSkills(selectedExamId);
+    if (section === "org") loadOrg();
+  }, [section, selectedExamId, loadInvestigations, loadCollusions, loadSkills, loadOrg]);
+
+  const runAiInvestigate = async (sid) => {
+    if (!sid) return;
+    setBusy(true);
+    try {
+      const { data } = await http.post(`/intelligence/sessions/${sid}/investigate`);
+      setActiveInv(data.investigation);
+      toast.success("AI Investigation report generated");
+      loadInvestigations();
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitForensicOutcome = async () => {
+    if (!forensicSessionId) return;
+    setBusy(true);
+    try {
+      await http.patch(`/forensics/sessions/${forensicSessionId}/outcome`, {
+        status: forensicOutcome,
+        note: forensicNote,
+      });
+      toast.success("Forensic outcome recorded with AuditLog entry");
+      setForensicNote("");
+      loadForensics(forensicSessionId);
+      loadInvestigations();
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runCollusionAnalyze = async () => {
+    if (!selectedExamId) return;
+    setBusy(true);
+    try {
+      const { data } = await http.post(`/intelligence/exams/${selectedExamId}/collusion/analyze`);
+      setCollusions(data.collusions || []);
+      toast.success(`Analyzed exam submissions (${data.collusions?.length || 0} similarity alert(s))`);
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const navItems = [
+    { id: "copilot", label: "AI Investigation Copilot", icon: Brain },
+    { id: "forensics", label: "Digital Forensics", icon: FileSearch },
+    { id: "remoteguard", label: "RemoteGuard Center", icon: ShieldCheck },
+    { id: "collusion", label: "Collusion Analytics", icon: Users },
+    { id: "skills", label: "Skill Intelligence", icon: Award },
+    { id: "org", label: "Organisation Settings", icon: Building2 },
+  ];
+
+  return (
+    <section className="mt-10 rounded-2xl border bg-card p-6" data-testid="hr-intelligence-hub">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
+        <div>
+          <h2 className="font-display text-lg font-bold">ExamGuard 2.0 — Security, AI Copilot &amp; Digital Forensics</h2>
+          <p className="text-xs text-muted-foreground">
+            Correlates multi-source telemetry into explainable, tamper-evident investigations for transparent HR review.
+          </p>
+        </div>
+        {exams.length > 0 && (
+          <select
+            value={selectedExamId}
+            onChange={(e) => setSelectedExamId(e.target.value)}
+            className="rounded-lg border bg-background px-3 py-1.5 text-xs"
+            data-testid="hub-exam-select"
+          >
+            {exams.map((ex) => (
+              <option key={ex._id} value={ex._id}>
+                {ex.title}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
+      <div className="mt-4 flex flex-wrap gap-2">
+        {navItems.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setSection(id)}
+            data-testid={`hub-tab-${id}`}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+              section === id ? "border-primary bg-primary text-primary-foreground" : "hover:bg-accent"
+            }`}
+          >
+            <Icon className="h-3.5 w-3.5" />
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {section === "copilot" && (
+        <div className="mt-5 grid gap-5 lg:grid-cols-2" data-testid="hub-copilot-panel">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">AI Investigations ({investigations.length})</h3>
+              <Button size="sm" variant="outline" onClick={loadInvestigations} className="gap-1.5">
+                <RefreshCw className="h-3.5 w-3.5" /> Refresh
+              </Button>
+            </div>
+            <div className="flex gap-2">
+              <input
+                value={forensicSessionId}
+                onChange={(e) => setForensicSessionId(e.target.value)}
+                placeholder="Enter Session ID to run AI Investigation…"
+                className="flex-1 rounded-lg border bg-background px-3 py-1.5 text-xs"
+                data-testid="copilot-session-input"
+              />
+              <Button size="sm" disabled={busy || !forensicSessionId} onClick={() => runAiInvestigate(forensicSessionId)} data-testid="copilot-run-button">
+                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Analyze"}
+              </Button>
+            </div>
+            {investigations.length === 0 ? (
+              <p className="rounded-lg border border-dashed p-5 text-center text-xs text-muted-foreground">
+                No AI investigations generated yet. Enter a Session ID above or launch Hackathon Demo.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {investigations.map((inv) => (
+                  <div
+                    key={inv._id}
+                    onClick={() => setActiveInv(inv)}
+                    className={`cursor-pointer rounded-lg border p-3 text-xs transition-colors hover:bg-muted/40 ${
+                      activeInv?._id === inv._id ? "border-primary bg-primary/5" : ""
+                    }`}
+                  >
+                    <div className="flex items-center justify-between font-semibold">
+                      <span>{inv.incidentTitle}</span>
+                      <span className="rounded bg-muted px-2 py-0.5 text-[10px]">Confidence {inv.confidence}%</span>
+                    </div>
+                    <p className="mt-1 text-muted-foreground">
+                      {inv.candidateId?.email || "Candidate"} · {inv.examId?.title || "Exam"} · Outcome:{" "}
+                      <strong className="capitalize">{String(inv.outcome?.status || "pending_review").replace(/_/g, " ")}</strong>
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl border bg-muted/20 p-4 text-xs">
+            {!activeInv ? (
+              <p className="py-12 text-center text-muted-foreground">Select an investigation on the left to inspect facts, inferences, and recommendations.</p>
+            ) : (
+              <div className="space-y-3" data-testid="copilot-detail">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h4 className="font-display text-sm font-bold">{activeInv.incidentTitle}</h4>
+                    <p className="text-[11px] text-muted-foreground">
+                      Provider: {activeInv.providerUsed} · Confidence: {activeInv.confidence}/100
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setForensicSessionId(activeInv.sessionId);
+                      setSection("forensics");
+                      loadForensics(activeInv.sessionId);
+                    }}
+                  >
+                    Open Forensics
+                  </Button>
+                </div>
+                <div className="rounded-lg border bg-background p-3">
+                  <p className="font-semibold uppercase text-[10px] text-primary">AI Advisory Assessment (Not a Verdict)</p>
+                  <p className="mt-1 leading-relaxed">{activeInv.aiAssessment}</p>
+                  <p className="mt-1 text-[11px] text-muted-foreground">{activeInv.confidenceExplanation}</p>
+                </div>
+                <div>
+                  <p className="font-semibold uppercase text-[10px] text-muted-foreground">Observed Facts</p>
+                  <ul className="mt-1 list-disc space-y-1 pl-4">
+                    {(activeInv.observedFacts || []).map((f, idx) => <li key={idx}>{f}</li>)}
+                  </ul>
+                </div>
+                {(activeInv.recommendedActions || []).length > 0 && (
+                  <div>
+                    <p className="font-semibold uppercase text-[10px] text-muted-foreground">Recommended HR Steps</p>
+                    <ul className="mt-1 list-disc space-y-1 pl-4 text-muted-foreground">
+                      {activeInv.recommendedActions.map((a, idx) => <li key={idx}>{a}</li>)}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {section === "forensics" && (
+        <div className="mt-5 space-y-4" data-testid="hub-forensics-panel">
+          <div className="flex flex-wrap gap-2">
+            <input
+              value={forensicSessionId}
+              onChange={(e) => setForensicSessionId(e.target.value)}
+              placeholder="Paste Session ID to inspect tamper-evident hash chain…"
+              className="flex-1 min-w-[240px] rounded-lg border bg-background px-3 py-1.5 text-xs"
+              data-testid="forensics-session-input"
+            />
+            <Button size="sm" disabled={busy || !forensicSessionId} onClick={() => loadForensics(forensicSessionId)} data-testid="forensics-load-button">
+              Inspect Timeline
+            </Button>
+            {forensicSessionId && (
+              <a
+                href={`${BACKEND_URL}/api/forensics/sessions/${forensicSessionId}/export?format=csv`}
+                className="inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-medium hover:bg-accent"
+              >
+                <Download className="h-3.5 w-3.5" /> Export CSV
+              </a>
+            )}
+          </div>
+
+          {forensics && (
+            <div className="space-y-4 text-xs">
+              <div className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3 ${forensics.integrity?.verified ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-red-300 bg-red-50 text-red-900"}`}>
+                <div className="flex items-center gap-2 font-semibold">
+                  {forensics.integrity?.verified ? <CheckCircle2 className="h-4 w-4" /> : <AlertTriangle className="h-4 w-4" />}
+                  Hash Chain {forensics.integrity?.verified ? "Verified Intact" : `Broken at seq ${forensics.integrity?.brokenAtSeq}`} ({forensics.integrity?.chainedEvents || 0} chained events)
+                </div>
+                <span className="text-[11px]">{forensics.integrity?.disclaimer}</span>
+              </div>
+
+              <div className="rounded-lg border p-3 space-y-2">
+                <p className="font-semibold">Record Formal HR Investigation Outcome</p>
+                <div className="flex flex-wrap gap-2">
+                  <select value={forensicOutcome} onChange={(e) => setForensicOutcome(e.target.value)} className="rounded-lg border bg-background px-2.5 py-1.5 text-xs">
+                    {OUTCOME_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                  </select>
+                  <input
+                    value={forensicNote}
+                    onChange={(e) => setForensicNote(e.target.value)}
+                    placeholder="Evidence rationale note…"
+                    className="flex-1 rounded-lg border bg-background px-2.5 py-1.5 text-xs"
+                  />
+                  <Button size="sm" disabled={busy} onClick={submitForensicOutcome}>Save Outcome</Button>
+                </div>
+              </div>
+
+              <div className="max-h-72 space-y-1.5 overflow-y-auto rounded-lg border p-3">
+                {(forensics.events || []).map((ev) => (
+                  <div key={ev._id} className="flex flex-wrap items-center justify-between gap-2 border-b pb-1.5 last:border-none">
+                    <div>
+                      <span className="font-mono text-[10px] text-muted-foreground">#{ev.chainSeq || 0} </span>
+                      <span className="font-semibold capitalize">{String(ev.type).replace(/_/g, " ")}</span>
+                      <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-[10px]">{ev.source}</span>
+                      {ev.meta?.detail && <span className="ml-2 text-muted-foreground">{ev.meta.detail}</span>}
+                    </div>
+                    <span className="font-mono text-[10px] text-muted-foreground">{ev.eventHash ? `sha256:${ev.eventHash.slice(0, 12)}…` : "legacy"}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {section === "remoteguard" && (
+        <div className="mt-5" data-testid="hub-remoteguard-panel">
+          <RemoteAssistancePanel />
+        </div>
+      )}
+
+      {section === "collusion" && (
+        <div className="mt-5 space-y-4 text-xs" data-testid="hub-collusion-panel">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-muted-foreground">
+              Analyses normalised coding tokens (4-gram Jaccard), shared incorrect MCQ selections, and overlapping submission windows.
+            </p>
+            <Button size="sm" disabled={busy || !selectedExamId} onClick={runCollusionAnalyze} data-testid="run-collusion-button">
+              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : null}
+              Run Collusion &amp; Code Similarity Scan
+            </Button>
+          </div>
+          {collusions.length === 0 ? (
+            <p className="rounded-lg border border-dashed p-6 text-center text-muted-foreground">No high-similarity pairs detected for this examination.</p>
+          ) : (
+            <div className="space-y-2">
+              {collusions.map((c) => (
+                <div key={c._id} className="rounded-lg border p-3">
+                  <div className="flex items-center justify-between font-semibold">
+                    <span>{(c.candidateLabels || []).join(" ↔ ")}</span>
+                    <span className="rounded bg-amber-100 px-2 py-0.5 text-amber-800">{c.similarityScore}% similarity ({c.analysisType})</span>
+                  </div>
+                  <ul className="mt-1 list-disc pl-4 text-muted-foreground">
+                    {(c.matchingEvidence || []).map((m, i) => <li key={i}>{m}</li>)}
+                  </ul>
+                  <p className="mt-1 text-[11px] italic text-muted-foreground">{c.limitations}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {section === "skills" && (
+        <div className="mt-5 space-y-4 text-xs" data-testid="hub-skills-panel">
+          {!skillsData ? (
+            <p className="py-8 text-center text-muted-foreground">Loading candidate skill intelligence…</p>
+          ) : (skillsData.reports || []).length === 0 ? (
+            <p className="rounded-lg border border-dashed p-6 text-center text-muted-foreground">No candidate attempts recorded yet for this examination.</p>
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2">
+              {skillsData.reports.map((rep) => (
+                <div key={rep._id} className="rounded-lg border p-3.5 space-y-2">
+                  <div className="flex items-center justify-between font-semibold">
+                    <span>{rep.candidateId?.name || rep.candidateId?.email || "Candidate"}</span>
+                    <span className="rounded bg-primary/10 px-2 py-0.5 text-primary">{rep.skillLevel} · {rep.accuracyPct}%</span>
+                  </div>
+                  <p className="text-muted-foreground">
+                    Score {rep.overallScore}/{rep.maxScore} · Avg {rep.avgSecondsPerQuestion}s/question
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(rep.topicBreakdown || []).map((t) => (
+                      <span key={t.topic} className="rounded border px-2 py-0.5 text-[11px]">
+                        {t.topic}: {t.accuracyPct}%
+                      </span>
+                    ))}
+                  </div>
+                  {rep.strengths?.length > 0 && <p className="text-emerald-700">Strengths: {rep.strengths.join(", ")}</p>}
+                  {rep.improvements?.length > 0 && <p className="text-amber-700">Focus areas: {rep.improvements.join(", ")}</p>}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {section === "org" && (
+        <div className="mt-5 grid gap-5 text-xs md:grid-cols-2" data-testid="hub-org-panel">
+          <div className="space-y-3 rounded-lg border p-4">
+            <h3 className="font-semibold">HR Team Members ({orgData?.members?.length || 0})</h3>
+            <div className="space-y-1">
+              {(orgData?.members || []).map((m) => (
+                <div key={m._id} className="flex justify-between rounded bg-muted/40 px-2.5 py-1.5">
+                  <span>{m.name} ({m.email})</span>
+                  <span className="capitalize">{m.status}</span>
+                </div>
+              ))}
+            </div>
+            <div className="space-y-2 pt-2 border-t">
+              <p className="font-medium">Add Co-Administrator (HR)</p>
+              <input placeholder="Name" value={hrForm.name} onChange={(e) => setHrForm((f) => ({ ...f, name: e.target.value }))} className="w-full rounded border px-2.5 py-1.5" />
+              <input placeholder="Email" value={hrForm.email} onChange={(e) => setHrForm((f) => ({ ...f, email: e.target.value }))} className="w-full rounded border px-2.5 py-1.5" />
+              <input type="password" placeholder="Initial password (8+ chars)" value={hrForm.password} onChange={(e) => setHrForm((f) => ({ ...f, password: e.target.value }))} className="w-full rounded border px-2.5 py-1.5" />
+              <Button size="sm" onClick={async () => {
+                try {
+                  await http.post("/company/hr-members", hrForm);
+                  setHrForm({ name: "", email: "", password: "" });
+                  toast.success("HR member added");
+                  loadOrg();
+                } catch (e) { toast.error(apiError(e)); }
+              }}>Add HR Member</Button>
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <div className="rounded-lg border p-4 space-y-2">
+              <h3 className="font-semibold">Candidate Groups ({orgData?.company?.candidateGroups?.length || 0})</h3>
+              <input placeholder="Group name (e.g. Campus Batch A)" value={groupForm.name} onChange={(e) => setGroupForm((f) => ({ ...f, name: e.target.value }))} className="w-full rounded border px-2.5 py-1.5" />
+              <input placeholder="Emails comma-separated" value={groupForm.emails} onChange={(e) => setGroupForm((f) => ({ ...f, emails: e.target.value }))} className="w-full rounded border px-2.5 py-1.5" />
+              <Button size="sm" variant="outline" onClick={async () => {
+                try {
+                  await http.post("/company/groups", groupForm);
+                  setGroupForm({ name: "", emails: "" });
+                  toast.success("Candidate group saved");
+                  loadOrg();
+                } catch (e) { toast.error(apiError(e)); }
+              }}>Save Group</Button>
+            </div>
+            <div className="rounded-lg border p-4 space-y-2">
+              <h3 className="font-semibold">Examination Templates ({orgData?.company?.examTemplates?.length || 0})</h3>
+              <input placeholder="Template name" value={tplForm.name} onChange={(e) => setTplForm((f) => ({ ...f, name: e.target.value }))} className="w-full rounded border px-2.5 py-1.5" />
+              <Button size="sm" variant="outline" onClick={async () => {
+                try {
+                  await http.post("/company/templates", tplForm);
+                  setTplForm({ name: "", durationMinutes: 45, adaptiveMode: true });
+                  toast.success("Exam template saved");
+                  loadOrg();
+                } catch (e) { toast.error(apiError(e)); }
+              }}>Save Template</Button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

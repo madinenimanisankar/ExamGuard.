@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import http, { apiError, cachedGet, getCachedSync, invalidateCache } from "@/utils/api";
@@ -7,19 +7,16 @@ import { PageHead, StatusPill, Empty } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Plus, ClipboardList, Radar, Users, FileText, Mail, Pencil, Trash2, XCircle } from "lucide-react";
 
+const HRIntelligenceHub = lazy(() => import("@/components/HRIntelligenceHub"));
+
 export default function HRDashboard() {
   const { user, company } = useAuth();
   const [exams, setExams] = useState(() => getCachedSync("/exams", 60000)?.exams || null);
 
   const loadExams = useCallback((force = false) => {
     cachedGet("/exams", { ttlMs: 10000, force })
-      .then(({ data, fromCache }) => {
+      .then(({ data }) => {
         setExams(data.exams);
-        if (fromCache && !force) {
-          cachedGet("/exams", { force: true }).then((fresh) => {
-            setExams(fresh.data.exams);
-          }).catch(() => {});
-        }
       })
       .catch((e) => toast.error(apiError(e)));
   }, []);
@@ -144,6 +141,12 @@ export default function HRDashboard() {
             </div>
           ))}
         </div>
+      )}
+
+      {exams && (
+        <Suspense fallback={<div className="mt-8 h-32 animate-pulse rounded-2xl border bg-muted/40" />}>
+          <HRIntelligenceHub exams={exams} />
+        </Suspense>
       )}
     </div>
   );

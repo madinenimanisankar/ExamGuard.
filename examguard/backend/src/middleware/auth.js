@@ -56,8 +56,11 @@ function signAgentToken(user, session) {
 }
 
 function setAuthCookies(res, user) {
-  res.cookie('access_token', signAccessToken(user), cookieOptions(ACCESS_TTL_MS));
-  res.cookie('refresh_token', signRefreshToken(user), cookieOptions(REFRESH_TTL_MS));
+  const accessToken = signAccessToken(user);
+  const refreshToken = signRefreshToken(user);
+  res.cookie('access_token', accessToken, cookieOptions(ACCESS_TTL_MS));
+  res.cookie('refresh_token', refreshToken, cookieOptions(REFRESH_TTL_MS));
+  return { accessToken, refreshToken };
 }
 
 function clearAuthCookies(res) {
@@ -72,20 +75,24 @@ async function requireAuth(req, res, next) {
     if (!token && req.headers.authorization?.startsWith('Bearer ')) token = req.headers.authorization.slice(7);
     if (!token) throw new HttpError(401, 'Not authenticated');
     let payload;
+    const tJwt0 = process.hrtime.bigint();
     try {
       payload = jwt.verify(token, env.jwtSecret);
     } catch {
       throw new HttpError(401, 'Session expired. Please log in again.');
     }
+    req.perf?.mark('jwt', Number(process.hrtime.bigint() - tJwt0) / 1e6);
     if (payload.type !== 'access') throw new HttpError(401, 'Invalid token type');
     const cacheKey = `user:${payload.sub}`;
     let user = cache.get(cacheKey);
     if (!user) {
-      user = await User.findById(payload.sub)
-        .select('_id name email role status companyId emailVerified tokenVersion')
-        .lean();
+      const fetchUser = () =>
+        User.findById(payload.sub)
+          .select('_id name email role status companyId emailVerified tokenVersion')
+          .lean();
+      user = req.perf ? await req.perf.measure('db_user', fetchUser) : await fetchUser();
       if (!user) throw new HttpError(401, 'Account no longer exists');
-      cache.set(cacheKey, user, 10000);
+      cache.set(cacheKey, user, 30000);
     }
     if (user.status === 'suspended' || user.status === 'disabled') {
       cache.del(cacheKey);

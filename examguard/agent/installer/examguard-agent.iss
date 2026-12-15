@@ -3,7 +3,7 @@
 ; Build after `npm run build:exe`: iscc agent/installer/examguard-agent.iss
 
 #define MyAppName "ExamGuard Desktop Companion Agent"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "ExamGuard"
 #define MyAppExeName "examguard-agent.exe"
 
@@ -15,6 +15,7 @@ AppPublisher={#MyAppPublisher}
 DefaultDirName={localappdata}\ExamGuardAgent
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+CloseApplications=force
 OutputDir=..\dist
 OutputBaseFilename=ExamGuard-Agent-Setup
 Compression=lzma2
