@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
-import http, { apiError, BACKEND_URL } from "@/utils/api";
+import http, { apiError } from "@/utils/api";
 import RemoteAssistancePanel from "@/components/RemoteAssistancePanel";
 import { Button } from "@/components/ui/button";
 import {
@@ -34,6 +34,8 @@ export default function HRIntelligenceHub({ exams = [] }) {
   const [forensics, setForensics] = useState(null);
   const [forensicOutcome, setForensicOutcome] = useState("requires_further_investigation");
   const [forensicNote, setForensicNote] = useState("");
+  const [invOutcome, setInvOutcome] = useState("requires_further_investigation");
+  const [invNote, setInvNote] = useState("");
   const [collusions, setCollusions] = useState([]);
   const [collusionSessionCount, setCollusionSessionCount] = useState(null);
   const [examSessions, setExamSessions] = useState([]);
@@ -135,6 +137,51 @@ export default function HRIntelligenceHub({ exams = [] }) {
       setActiveInv(data.investigation);
       toast.success("AI Investigation report generated");
       loadInvestigations();
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitInvOutcome = async () => {
+    if (!activeInv?._id) return;
+    setBusy(true);
+    try {
+      const { data } = await http.patch(`/intelligence/investigations/${activeInv._id}/review`, {
+        status: invOutcome,
+        note: invNote,
+      });
+      setActiveInv((prev) => (prev ? { ...prev, outcome: data.investigation?.outcome || { status: invOutcome, note: invNote } } : prev));
+      setInvNote("");
+      toast.success("Investigation outcome saved to audit log");
+      loadInvestigations();
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const downloadForensics = async (format = "csv") => {
+    if (!forensicSessionId) return;
+    setBusy(true);
+    try {
+      const resp = await http.get(`/forensics/sessions/${forensicSessionId}/export?format=${format}`, {
+        responseType: "blob",
+      });
+      const blob = new Blob([resp.data], {
+        type: format === "csv" ? "text/csv;charset=utf-8;" : "application/json;charset=utf-8;",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `forensics-${forensicSessionId}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success(`Exported forensics ${format.toUpperCase()} package`);
     } catch (e) {
       toast.error(apiError(e));
     } finally {
@@ -307,14 +354,22 @@ export default function HRIntelligenceHub({ exams = [] }) {
                     size="sm"
                     variant="outline"
                     onClick={() => {
-                      setForensicSessionId(activeInv.sessionId);
+                      const sid = activeInv.sessionId?._id || activeInv.sessionId;
+                      setForensicSessionId(sid);
                       setSection("forensics");
-                      loadForensics(activeInv.sessionId);
+                      loadForensics(sid);
                     }}
                   >
                     Open Forensics
                   </Button>
                 </div>
+                {activeInv.riskBreakdown && (
+                  <div className="flex flex-wrap gap-2 text-[11px]">
+                    <span className="rounded border bg-background px-2 py-0.5">Browser Risk: <strong>{activeInv.riskBreakdown.browserRiskScore ?? 0}/100</strong></span>
+                    <span className="rounded border bg-background px-2 py-0.5">RemoteGuard Risk: <strong>{activeInv.riskBreakdown.remoteAssistanceRisk ?? 0}/100</strong></span>
+                    <span className="rounded border bg-background px-2 py-0.5">Effective Max: <strong>{activeInv.riskBreakdown.effectiveMaxRisk ?? 0}/100</strong></span>
+                  </div>
+                )}
                 <div className="rounded-lg border bg-background p-3">
                   <p className="font-semibold uppercase text-[10px] text-primary">AI Advisory Assessment (Not a Verdict)</p>
                   <p className="mt-1 leading-relaxed">{activeInv.aiAssessment}</p>
@@ -326,6 +381,26 @@ export default function HRIntelligenceHub({ exams = [] }) {
                     {(activeInv.observedFacts || []).map((f, idx) => <li key={idx}>{f}</li>)}
                   </ul>
                 </div>
+                {(activeInv.correlatedSignals || []).length > 0 && (
+                  <div>
+                    <p className="font-semibold uppercase text-[10px] text-muted-foreground">Correlated Signal Clusters ({activeInv.correlatedSignals.length})</p>
+                    <ul className="mt-1 list-disc space-y-1 pl-4 text-muted-foreground">
+                      {activeInv.correlatedSignals.map((c, idx) => (
+                        <li key={idx}>
+                          {c.label || c.summary || `${(c.types || []).join(" + ")} (${c.count || 0} events)`}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {(activeInv.contradictions || []).length > 0 && (
+                  <div className="rounded-lg border border-sky-200 bg-sky-50/60 p-2.5 text-[11px] text-sky-900">
+                    <p className="font-semibold">Mitigating / Context Signals</p>
+                    <ul className="mt-1 list-disc pl-4">
+                      {activeInv.contradictions.map((c, idx) => <li key={idx}>{c}</li>)}
+                    </ul>
+                  </div>
+                )}
                 {(activeInv.recommendedActions || []).length > 0 && (
                   <div>
                     <p className="font-semibold uppercase text-[10px] text-muted-foreground">Recommended HR Steps</p>
@@ -334,6 +409,25 @@ export default function HRIntelligenceHub({ exams = [] }) {
                     </ul>
                   </div>
                 )}
+                <div className="rounded-lg border bg-background p-3 space-y-2" data-testid="copilot-review-box">
+                  <p className="font-semibold uppercase text-[10px] text-muted-foreground">
+                    HR Investigation Decision ({String(activeInv.outcome?.status || "pending_review").replace(/_/g, " ")})
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <select value={invOutcome} onChange={(e) => setInvOutcome(e.target.value)} className="rounded-lg border bg-background px-2 py-1 text-xs">
+                      {OUTCOME_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                    </select>
+                    <input
+                      value={invNote}
+                      onChange={(e) => setInvNote(e.target.value)}
+                      placeholder="Optional investigation note…"
+                      className="flex-1 min-w-[140px] rounded-lg border bg-background px-2.5 py-1 text-xs"
+                    />
+                    <Button size="sm" disabled={busy} onClick={submitInvOutcome} data-testid="copilot-save-outcome">
+                      Save
+                    </Button>
+                  </div>
+                </div>
               </div>
             )}
           </div>
@@ -372,17 +466,32 @@ export default function HRIntelligenceHub({ exams = [] }) {
               Inspect Timeline
             </Button>
             {forensicSessionId && (
-              <a
-                href={`${BACKEND_URL}/api/forensics/sessions/${forensicSessionId}/export?format=csv`}
-                className="inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-medium hover:bg-accent"
-              >
-                <Download className="h-3.5 w-3.5" /> Export CSV
-              </a>
+              <>
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => downloadForensics("csv")} data-testid="forensics-export-csv" className="gap-1">
+                  <Download className="h-3.5 w-3.5" /> Export CSV
+                </Button>
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => downloadForensics("json")} data-testid="forensics-export-json" className="gap-1">
+                  <Download className="h-3.5 w-3.5" /> Export JSON
+                </Button>
+              </>
             )}
           </div>
 
           {forensics && (
             <div className="space-y-4 text-xs">
+              {forensics.session && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 p-3">
+                  <div>
+                    <span className="font-semibold">{forensics.session.candidate?.name || forensics.session.candidate?.email || "Candidate"}</span>
+                    <span className="ml-2 text-muted-foreground">· {forensics.session.examTitle} · {forensics.session.status}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-[11px]">
+                    <span>Browser Risk: <strong>{forensics.session.riskScore ?? 0}</strong></span>
+                    <span>RemoteGuard Risk: <strong>{forensics.session.remoteAssistanceRisk ?? 0}</strong></span>
+                    <span className="font-mono text-muted-foreground">Head: {String(forensics.session.lastEventHash || "GENESIS").slice(0, 14)}</span>
+                  </div>
+                </div>
+              )}
               <div className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3 ${forensics.integrity?.verified ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-red-300 bg-red-50 text-red-900"}`}>
                 <div className="flex items-center gap-2 font-semibold">
                   {forensics.integrity?.verified ? <CheckCircle2 className="h-4 w-4" /> : <AlertTriangle className="h-4 w-4" />}
@@ -408,18 +517,36 @@ export default function HRIntelligenceHub({ exams = [] }) {
               </div>
 
               <div className="max-h-72 space-y-1.5 overflow-y-auto rounded-lg border p-3">
-                {(forensics.events || []).map((ev) => (
-                  <div key={ev._id} className="flex flex-wrap items-center justify-between gap-2 border-b pb-1.5 last:border-none">
-                    <div>
-                      <span className="font-mono text-[10px] text-muted-foreground">#{ev.chainSeq || 0} </span>
-                      <span className="font-semibold capitalize">{String(ev.type).replace(/_/g, " ")}</span>
-                      <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-[10px]">{ev.source}</span>
-                      {ev.meta?.detail && <span className="ml-2 text-muted-foreground">{ev.meta.detail}</span>}
+                {(forensics.events || []).length === 0 ? (
+                  <p className="py-4 text-center text-muted-foreground">No security events recorded for this session.</p>
+                ) : (
+                  forensics.events.map((ev) => (
+                    <div key={ev._id} className="flex flex-wrap items-center justify-between gap-2 border-b pb-1.5 last:border-none">
+                      <div>
+                        <span className="font-mono text-[10px] text-muted-foreground">#{ev.chainSeq || 0} </span>
+                        <span className="font-semibold capitalize">{String(ev.type).replace(/_/g, " ")}</span>
+                        <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-[10px]">{ev.source}</span>
+                        {ev.meta?.detail && <span className="ml-2 text-muted-foreground">{ev.meta.detail}</span>}
+                      </div>
+                      <span className="font-mono text-[10px] text-muted-foreground">{ev.eventHash ? `sha256:${ev.eventHash.slice(0, 12)}…` : "legacy"}</span>
                     </div>
-                    <span className="font-mono text-[10px] text-muted-foreground">{ev.eventHash ? `sha256:${ev.eventHash.slice(0, 12)}…` : "legacy"}</span>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
+
+              {(forensics.auditLogs || []).length > 0 && (
+                <div className="rounded-lg border p-3 space-y-1.5">
+                  <p className="font-semibold">HR &amp; System Audit Trail ({forensics.auditLogs.length})</p>
+                  <div className="max-h-40 space-y-1 overflow-y-auto">
+                    {forensics.auditLogs.map((a) => (
+                      <div key={a._id} className="flex items-center justify-between text-[11px] text-muted-foreground border-b pb-1 last:border-none">
+                        <span><strong>{a.action}</strong> by {a.actorEmail || a.actorRole || "system"}</span>
+                        <span>{new Date(a.at).toLocaleString()}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

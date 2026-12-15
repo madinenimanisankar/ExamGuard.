@@ -30,6 +30,9 @@ const env = {
   agentDownloadWinUrl: process.env.AGENT_DOWNLOAD_WIN_URL || '',
   agentDownloadMacUrl: process.env.AGENT_DOWNLOAD_MAC_URL || '',
   agentDownloadLinuxUrl: process.env.AGENT_DOWNLOAD_LINUX_URL || '',
+  aiApiKey: process.env.AI_API_KEY || process.env.OPENAI_API_KEY || '',
+  aiProviderUrl: process.env.AI_PROVIDER_URL || 'https://api.openai.com/v1/chat/completions',
+  aiModel: process.env.AI_MODEL || 'gpt-4o-mini',
 };
 
 const VALID_EMAIL_PROVIDERS = ['console', 'smtp', 'resend', 'brevo'];

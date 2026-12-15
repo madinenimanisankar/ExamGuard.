@@ -13,6 +13,7 @@ const evaluator = require('./evaluator');
 const eventQueue = require('./eventQueue');
 const securityBus = require('./securityBus');
 const remoteRisk = require('./remoteAssistanceRiskEngine');
+const aiInvestigationService = require('./aiInvestigationService');
 const redis = require('./redisClient');
 const cache = require('../utils/cache');
 
@@ -158,7 +159,7 @@ async function sweepOnce() {
       if (!claimed) continue;
 
       const [exam, questions, subs] = await Promise.all([
-        Exam.findById(claimed.examId).select('negativeMarking').lean(),
+        Exam.findById(claimed.examId).select('companyId negativeMarking').lean(),
         Question.find({ examId: claimed.examId }).sort({ order: 1 }).lean(),
         Submission.find({ sessionId: claimed._id }).lean(),
       ]);
@@ -167,6 +168,9 @@ async function sweepOnce() {
         await ExamSession.updateOne({ _id: claimed._id }, { $set: { submittedAt: claimed.endsAt } });
       }
       cache.del(`sess:${claimed._id}`);
+      if (exam?.companyId) {
+        await aiInvestigationService.investigateSession({ sessionId: claimed._id, companyId: exam.companyId }).catch(() => {});
+      }
       AuditLog.create({
         actorId: claimed.candidateId,
         actorEmail: 'system-sweeper',

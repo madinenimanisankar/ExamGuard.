@@ -9,7 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
-import { RefreshCw, SlidersHorizontal, Save, Loader2, Radio, Clock, Camera, MessageSquareWarning, OctagonX } from "lucide-react";
+import { RefreshCw, SlidersHorizontal, Save, Loader2, Radio, Clock, Camera, MessageSquareWarning, OctagonX, Brain, FileSearch } from "lucide-react";
 
 const WEIGHT_KEYS = [
   "tab_hidden", "window_blur", "fullscreen_exit", "copy_attempt", "paste_attempt",
@@ -49,6 +49,9 @@ export default function ExamMonitor() {
   const [extraMinutes, setExtraMinutes] = useState(10);
   const [extendReason, setExtendReason] = useState("");
   const [interveneBusy, setInterveneBusy] = useState(false);
+  const [copilotResult, setCopilotResult] = useState(null);
+  const [forensicIntegrity, setForensicIntegrity] = useState(null);
+  const [aiBusy, setAiBusy] = useState(false);
 
   const loadSessions = useCallback(() => {
     const params = new URLSearchParams({ examId, page: String(page), limit: "25" });
@@ -159,6 +162,8 @@ export default function ExamMonitor() {
     setTimelineLoading(true);
     setTimelineEvents([]);
     setTimelineMedia([]);
+    setCopilotResult(null);
+    setForensicIntegrity(null);
     try {
       const [evRes, mediaRes] = await Promise.allSettled([
         http.get(`/security/sessions/${sid}/events`),
@@ -215,6 +220,36 @@ export default function ExamMonitor() {
       toast.error(apiError(e));
     } finally {
       setInterveneBusy(false);
+    }
+  };
+
+  const runSessionCopilot = async () => {
+    if (!timelineSession || aiBusy) return;
+    const sid = timelineSession.id || timelineSession._id;
+    setAiBusy(true);
+    try {
+      const { data } = await http.post(`/intelligence/sessions/${sid}/investigate`);
+      setCopilotResult(data.investigation || null);
+      toast.success("AI Investigation generated");
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const verifySessionForensics = async () => {
+    if (!timelineSession || aiBusy) return;
+    const sid = timelineSession.id || timelineSession._id;
+    setAiBusy(true);
+    try {
+      const { data } = await http.get(`/forensics/sessions/${sid}`);
+      setForensicIntegrity(data.integrity || null);
+      toast.success(data.integrity?.verified ? "Forensic hash chain verified intact" : "Hash chain mismatch detected");
+    } catch (e) {
+      toast.error(apiError(e));
+    } finally {
+      setAiBusy(false);
     }
   };
 
@@ -443,6 +478,36 @@ export default function ExamMonitor() {
                       <OctagonX className="h-3.5 w-3.5" /> Force-submit / Terminate
                     </Button>
                   </div>
+                </div>
+              )}
+
+              {timelineSession && (
+                <div className="rounded-xl border border-slate-200 bg-muted/20 p-3.5 space-y-2.5" data-testid="monitor-ai-forensics-box">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-foreground">AI Investigation &amp; Digital Forensics</p>
+                    <div className="flex flex-wrap gap-2">
+                      <Button size="sm" variant="outline" onClick={runSessionCopilot} disabled={aiBusy} data-testid="monitor-run-copilot-button" className="gap-1.5">
+                        <Brain className="h-3.5 w-3.5" /> {aiBusy ? "Running…" : "AI Investigate"}
+                      </Button>
+                      <Button size="sm" variant="outline" onClick={verifySessionForensics} disabled={aiBusy} data-testid="monitor-verify-forensics-button" className="gap-1.5">
+                        <FileSearch className="h-3.5 w-3.5" /> Verify Hash Chain
+                      </Button>
+                    </div>
+                  </div>
+                  {forensicIntegrity && (
+                    <p className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${forensicIntegrity.verified ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-red-300 bg-red-50 text-red-900"}`}>
+                      Hash Chain {forensicIntegrity.verified ? "Verified Intact" : `Broken at seq ${forensicIntegrity.brokenAtSeq}`} ({forensicIntegrity.chainedEvents || 0} chained events)
+                    </p>
+                  )}
+                  {copilotResult && (
+                    <div className="rounded-lg border bg-background p-2.5 text-xs space-y-1">
+                      <div className="flex items-center justify-between font-semibold">
+                        <span>{copilotResult.incidentTitle}</span>
+                        <span className="rounded bg-muted px-2 py-0.5 text-[10px]">Confidence {copilotResult.confidence}% · {copilotResult.providerUsed}</span>
+                      </div>
+                      <p className="text-muted-foreground">{copilotResult.aiAssessment}</p>
+                    </div>
+                  )}
                 </div>
               )}
 

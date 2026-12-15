@@ -9,6 +9,7 @@ const mediaStorage = require('../services/mediaStorage');
 const evaluator = require('../services/evaluator');
 const securityEngine = require('../services/securityEngine');
 const securityBus = require('../services/securityBus');
+const aiInvestigationService = require('../services/aiInvestigationService');
 const { finalizeSessionSubmissions } = require('../services/sessionSweeper');
 const cache = require('../utils/cache');
 const { signAgentToken } = require('../middleware/auth');
@@ -606,7 +607,7 @@ exports.submit = asyncHandler(async (req, res) => {
     throw new HttpError(409, 'The examination time is over and your saved answers were recorded');
   }
   const [exam, questions, subs] = await Promise.all([
-    Exam.findById(session.examId).select('resultVisibility resultsReleased negativeMarking').lean(),
+    Exam.findById(session.examId).select('companyId resultVisibility resultsReleased negativeMarking').lean(),
     Question.find({ examId: session.examId }).sort({ order: 1 }).lean(),
     Submission.find({ sessionId: session._id }),
   ]);
@@ -615,6 +616,9 @@ exports.submit = asyncHandler(async (req, res) => {
   session.submittedAt = now;
   await session.save();
   cache.del(`sess:${session._id}`);
+  if (exam?.companyId) {
+    await aiInvestigationService.investigateSession({ sessionId: session._id, companyId: exam.companyId }).catch(() => {});
+  }
   logAuditAsync(req, 'attempt.submit', { targetType: 'exam', targetId: session.examId, meta: { autoScore, pendingReview } });
   const scoreVisible = exam?.resultVisibility === 'immediate' || exam?.resultsReleased;
   res.json({
