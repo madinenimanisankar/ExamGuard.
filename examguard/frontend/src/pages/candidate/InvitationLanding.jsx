@@ -29,15 +29,14 @@ export default function InvitationLanding() {
     e.preventDefault();
     setBusy(true);
     try {
-      await http.post("/auth/candidate/register", { invitationToken: token, ...form });
-      const me = await http.get("/auth/me");
-      setUser(me.data.user);
+      const { data: regData } = await http.post("/auth/candidate/register", { invitationToken: token, ...form });
+      setUser(regData.user);
       toast.success("Registered — good luck!");
       navigate("/candidate");
     } catch (err) {
       if (err?.response?.data?.code === "ACCOUNT_EXISTS") {
-        toast.info("Account exists — log in, then reopen this invitation link to accept it.");
-        navigate("/login");
+        toast.info("An account already exists for this email. Please log in with your existing password to accept this invitation.");
+        navigate(`/login?redirect=${encodeURIComponent(`/candidate/invitation/${token}`)}`);
       } else {
         toast.error(apiError(err));
       }
@@ -148,6 +147,16 @@ export default function InvitationLanding() {
               <input id="password" data-testid="invitation-password-input" type="password" required value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} placeholder="8+ chars, letter + number" className="w-full rounded-lg border px-3 py-2.5 text-sm outline-none focus:ring-2 ring-primary" />
             </div>
             <Button type="submit" className="w-full" disabled={busy} data-testid="invitation-register-button">{busy && <Loader2 className="h-4 w-4 animate-spin" />} Register with this invitation</Button>
+            <p className="text-center text-xs text-muted-foreground">
+              Already registered with this email?{" "}
+              <Link
+                to={`/login?redirect=${encodeURIComponent(`/candidate/invitation/${token}`)}`}
+                className="font-semibold text-primary hover:underline"
+                data-testid="invitation-existing-login-link"
+              >
+                Log in to accept
+              </Link>
+            </p>
           </form>
         )}
         {invitable && user && user.role !== "candidate" && (

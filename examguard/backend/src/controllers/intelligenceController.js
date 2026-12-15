@@ -236,18 +236,26 @@ exports.recordForensicOutcome = asyncHandler(async (req, res) => {
 
 // ---- Collusion & Code Similarity ----
 exports.analyzeCollusion = asyncHandler(async (req, res) => {
-  const findings = await collusionService.analyzeExamCollusion({
-    examId: req.params.examId,
-    companyId: req.user.companyId,
-  });
-  logAuditAsync(req, 'intelligence.collusion_analyze', { targetType: 'exam', targetId: req.params.examId, meta: { count: findings.length } });
-  res.json({ ok: true, analyzed: true, collusions: findings });
+  const [findings, examOwned] = await Promise.all([
+    collusionService.analyzeExamCollusion({
+      examId: req.params.examId,
+      companyId: req.user.companyId,
+    }),
+    Exam.exists({ _id: req.params.examId, companyId: req.user.companyId }),
+  ]);
+  const sessionCount = examOwned ? await ExamSession.countDocuments({ examId: req.params.examId }) : 0;
+  logAuditAsync(req, 'intelligence.collusion_analyze', { targetType: 'exam', targetId: req.params.examId, meta: { count: findings.length, sessionCount } });
+  res.json({ ok: true, analyzed: true, sessionCount, collusions: findings });
 });
 
 exports.listCollusions = asyncHandler(async (req, res) => {
   const filter = { examId: req.params.examId, companyId: req.user.companyId };
-  const collusions = await CollusionAlert.find(filter).sort({ similarityScore: -1 }).limit(100).lean();
-  res.json({ collusions });
+  const [collusions, examOwned] = await Promise.all([
+    CollusionAlert.find(filter).sort({ similarityScore: -1 }).limit(100).lean(),
+    Exam.exists({ _id: req.params.examId, companyId: req.user.companyId }),
+  ]);
+  const sessionCount = examOwned ? await ExamSession.countDocuments({ examId: req.params.examId }) : 0;
+  res.json({ collusions, sessionCount });
 });
 
 exports.reviewCollusion = asyncHandler(async (req, res) => {

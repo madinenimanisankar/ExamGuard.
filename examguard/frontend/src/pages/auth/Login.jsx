@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { ShieldCheck, Loader2 } from "lucide-react";
 import http, { apiError, invalidateCache } from "@/utils/api";
@@ -7,6 +7,9 @@ import { useAuth } from "@/context/AuthContext";
 
 export default function Login() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const redirectTarget = searchParams.get("redirect") || "";
+  const safeRedirect = redirectTarget.startsWith("/") && !redirectTarget.startsWith("//") ? redirectTarget : "";
   const { setUser, setCompany } = useAuth();
   const [form, setForm] = useState({ email: "", password: "" });
   const [busy, setBusy] = useState(false);
@@ -33,7 +36,8 @@ export default function Login() {
       setCompany(data.company);
       const role = data.user?.role;
       toast.success(`Welcome back, ${data.user?.name || "user"}`);
-      if (role === "hr") navigate("/hr");
+      if (safeRedirect) navigate(safeRedirect);
+      else if (role === "hr") navigate("/hr");
       else if (role === "admin") navigate("/admin");
       else navigate("/candidate");
     } catch (err) {

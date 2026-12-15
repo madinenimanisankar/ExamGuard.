@@ -35,6 +35,8 @@ export default function HRIntelligenceHub({ exams = [] }) {
   const [forensicOutcome, setForensicOutcome] = useState("requires_further_investigation");
   const [forensicNote, setForensicNote] = useState("");
   const [collusions, setCollusions] = useState([]);
+  const [collusionSessionCount, setCollusionSessionCount] = useState(null);
+  const [examSessions, setExamSessions] = useState([]);
   const [skillsData, setSkillsData] = useState(null);
   const [orgData, setOrgData] = useState(null);
   const [groupForm, setGroupForm] = useState({ name: "", emails: "" });
@@ -68,11 +70,29 @@ export default function HRIntelligenceHub({ exams = [] }) {
     }
   }, []);
 
+  const loadExamSessions = useCallback(async (eid) => {
+    if (!eid) {
+      setExamSessions([]);
+      return;
+    }
+    try {
+      const { data } = await http.get(`/security/sessions?examId=${eid}&limit=50`);
+      setExamSessions(data?.sessions || []);
+    } catch {
+      setExamSessions([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadExamSessions(selectedExamId);
+  }, [selectedExamId, loadExamSessions]);
+
   const loadCollusions = useCallback(async (eid) => {
     if (!eid) return;
     try {
       const { data } = await http.get(`/intelligence/exams/${eid}/collusion`);
       setCollusions(data.collusions || []);
+      if (typeof data.sessionCount === "number") setCollusionSessionCount(data.sessionCount);
     } catch (e) {
       toast.error(apiError(e));
     }
@@ -147,7 +167,8 @@ export default function HRIntelligenceHub({ exams = [] }) {
     try {
       const { data } = await http.post(`/intelligence/exams/${selectedExamId}/collusion/analyze`);
       setCollusions(data.collusions || []);
-      toast.success(`Analyzed exam submissions (${data.collusions?.length || 0} similarity alert(s))`);
+      if (typeof data.sessionCount === "number") setCollusionSessionCount(data.sessionCount);
+      toast.success(`Analyzed ${typeof data.sessionCount === "number" ? `${data.sessionCount} session(s)` : "exam submissions"} (${data.collusions?.length || 0} similarity alert(s))`);
     } catch (e) {
       toast.error(apiError(e));
     } finally {
@@ -215,11 +236,26 @@ export default function HRIntelligenceHub({ exams = [] }) {
                 <RefreshCw className="h-3.5 w-3.5" /> Refresh
               </Button>
             </div>
+            {examSessions.length > 0 && (
+              <select
+                value={forensicSessionId}
+                onChange={(e) => setForensicSessionId(e.target.value)}
+                className="w-full rounded-lg border bg-background px-3 py-1.5 text-xs"
+                data-testid="copilot-session-select"
+              >
+                <option value="">Select a candidate session from this exam…</option>
+                {examSessions.map((s) => (
+                  <option key={s.id || s._id} value={s.id || s._id}>
+                    {s.candidate?.name || s.candidate?.email || "Candidate"} · {s.status} · Risk {s.riskScore ?? 0}
+                  </option>
+                ))}
+              </select>
+            )}
             <div className="flex gap-2">
               <input
                 value={forensicSessionId}
                 onChange={(e) => setForensicSessionId(e.target.value)}
-                placeholder="Enter Session ID to run AI Investigation…"
+                placeholder="Select a candidate session above or paste a Session ID…"
                 className="flex-1 rounded-lg border bg-background px-3 py-1.5 text-xs"
                 data-testid="copilot-session-input"
               />
@@ -229,7 +265,7 @@ export default function HRIntelligenceHub({ exams = [] }) {
             </div>
             {investigations.length === 0 ? (
               <p className="rounded-lg border border-dashed p-5 text-center text-xs text-muted-foreground">
-                No AI investigations generated yet. Enter a Session ID above or launch Hackathon Demo.
+                No AI investigations generated yet. Once candidates start an exam, pick a session above (or paste a Session ID) and click Analyze.
               </p>
             ) : (
               <div className="space-y-2">
@@ -306,11 +342,29 @@ export default function HRIntelligenceHub({ exams = [] }) {
 
       {section === "forensics" && (
         <div className="mt-5 space-y-4" data-testid="hub-forensics-panel">
+          {examSessions.length > 0 && (
+            <select
+              value={forensicSessionId}
+              onChange={(e) => {
+                setForensicSessionId(e.target.value);
+                if (e.target.value) loadForensics(e.target.value);
+              }}
+              className="w-full max-w-md rounded-lg border bg-background px-3 py-1.5 text-xs"
+              data-testid="forensics-session-select"
+            >
+              <option value="">Select a candidate session to inspect…</option>
+              {examSessions.map((s) => (
+                <option key={s.id || s._id} value={s.id || s._id}>
+                  {s.candidate?.name || s.candidate?.email || "Candidate"} · {s.status} · Risk {s.riskScore ?? 0}
+                </option>
+              ))}
+            </select>
+          )}
           <div className="flex flex-wrap gap-2">
             <input
               value={forensicSessionId}
               onChange={(e) => setForensicSessionId(e.target.value)}
-              placeholder="Paste Session ID to inspect tamper-evident hash chain…"
+              placeholder="Select a candidate session above or paste a Session ID…"
               className="flex-1 min-w-[240px] rounded-lg border bg-background px-3 py-1.5 text-xs"
               data-testid="forensics-session-input"
             />
@@ -389,7 +443,18 @@ export default function HRIntelligenceHub({ exams = [] }) {
             </Button>
           </div>
           {collusions.length === 0 ? (
-            <p className="rounded-lg border border-dashed p-6 text-center text-muted-foreground">No high-similarity pairs detected for this examination.</p>
+            <div className="rounded-lg border border-dashed p-6 text-center text-muted-foreground space-y-1">
+              <p>No high-similarity pairs detected for this examination.</p>
+              {typeof collusionSessionCount === "number" && collusionSessionCount < 2 ? (
+                <p className="text-[11px]">
+                  {collusionSessionCount} candidate session recorded so far — at least 2 submitted/active sessions are required to compare coding &amp; MCQ similarity pairs.
+                </p>
+              ) : typeof collusionSessionCount === "number" ? (
+                <p className="text-[11px]">
+                  Checked {collusionSessionCount} candidate sessions — none exceeded the 75% code/MCQ collusion threshold.
+                </p>
+              ) : null}
+            </div>
           ) : (
             <div className="space-y-2">
               {collusions.map((c) => (
